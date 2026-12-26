@@ -36,7 +36,6 @@ dependencies:
   cupertino_icons: ^1.0.8
   fl_chart: ^1.2.0
   image_picker: ^1.1.2
-  mailer: ^7.1.0
   crypto: ^3.0.7
   supabase_flutter: ^2.5.4
   http: ^1.6.0

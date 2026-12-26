@@ -2,6 +2,9 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import '../database_helper.dart';
 import '../main.dart';
 import '../screens/login_screen.dart';
 import '../screens/parent_dashboard_screen.dart';
@@ -10,10 +13,40 @@ class PushNotificationService {
   final FirebaseMessaging _fcm = FirebaseMessaging.instance;
   final FlutterLocalNotificationsPlugin _localNotifications = FlutterLocalNotificationsPlugin();
 
+  String? _resolveCurrentUsername() {
+    final loggedIn = LoginScreen.loggedInUser?.trim();
+    if (loggedIn != null && loggedIn.isNotEmpty) return loggedIn;
+    try {
+      final authEmail = Supabase.instance.client.auth.currentUser?.email?.trim();
+      if (authEmail != null && authEmail.isNotEmpty) return authEmail;
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _syncTokenToDatabase(String? token) async {
+    if (token == null || token.trim().isEmpty) return;
+    final username = _resolveCurrentUsername();
+    if (username == null) return;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pushEnabled = prefs.getBool('pref_push_notifications') ?? true;
+      if (!pushEnabled) return;
+
+      await DatabaseHelper().updateUserFCMToken(username, token.trim());
+    } catch (e) {
+      if (kDebugMode) {
+        print('Failed to sync FCM token: $e');
+      }
+    }
+  }
+
   Future<void> initialize() async {
     // 1. Initialize local notifications for Android
-    const AndroidInitializationSettings initializationSettingsAndroid = AndroidInitializationSettings('@mipmap/ic_launcher');
-    const InitializationSettings initializationSettings = InitializationSettings(android: initializationSettingsAndroid);
+    const AndroidInitializationSettings initializationSettingsAndroid =
+        AndroidInitializationSettings('@mipmap/ic_launcher');
+    const InitializationSettings initializationSettings =
+        InitializationSettings(android: initializationSettingsAndroid);
     await _localNotifications.initialize(settings: initializationSettings);
 
     // 2. Create High Importance Channel for Android Banners
@@ -52,36 +85,50 @@ class PushNotificationService {
 
     if (settings.authorizationStatus == AuthorizationStatus.authorized) {
       try {
-        // Get the token
-        String? token = await _fcm.getToken();
+        final String? token = await _fcm.getToken();
         if (kDebugMode) {
           print('FCM Token: $token');
         }
+        await _syncTokenToDatabase(token);
       } catch (e) {
         if (kDebugMode) {
           print('Could not retrieve FCM token: $e');
         }
       }
-      
-      // TODO: Save token to Supabase or your preferred database here
-      // saveTokenToDatabase(token);
 
-      // Listen to token refreshes
-      _fcm.onTokenRefresh.listen((newToken) {
+      // Listen to token refreshes and persist them to Supabase
+      _fcm.onTokenRefresh.listen((newToken) async {
         if (kDebugMode) {
           print('FCM Token Refreshed: $newToken');
         }
-        // TODO: Update token in database
-        // saveTokenToDatabase(newToken);
+        await _syncTokenToDatabase(newToken);
       });
 
-      // Handle foreground messages
-      FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+      // Handle foreground messages (respecting user notification preferences)
+      FirebaseMessaging.onMessage.listen((RemoteMessage message) async {
         if (kDebugMode) {
           print('Received a foreground message: ${message.messageId}');
         }
-        RemoteNotification? notification = message.notification;
-        AndroidNotification? android = message.notification?.android;
+
+        final prefs = await SharedPreferences.getInstance();
+        final pushEnabled = prefs.getBool('pref_push_notifications') ?? true;
+        if (!pushEnabled) return;
+
+        final route = (message.data['route'] ?? '').toString().toLowerCase();
+        final titleLower = (message.notification?.title ?? '').toLowerCase();
+
+        final isAttendance = route == 'attendance' || titleLower.contains('attendance');
+        final isAnnouncement = route == 'announcements' || titleLower.contains('announcement');
+
+        if (isAttendance && !(prefs.getBool('pref_attendance_alerts') ?? true)) {
+          return;
+        }
+        if (isAnnouncement && !(prefs.getBool('pref_announcement_alerts') ?? true)) {
+          return;
+        }
+
+        final RemoteNotification? notification = message.notification;
+        final AndroidNotification? android = message.notification?.android;
 
         // If message has notification payload, show local notification
         if (notification != null && android != null) {
@@ -132,7 +179,7 @@ class PushNotificationService {
   void _handleDeepLink(RemoteMessage message) {
     if (message.data.containsKey('route')) {
       String route = message.data['route'];
-      
+
       // If user is currently logged in as parent, navigate directly
       if (LoginScreen.loggedInUser != null && LoginScreen.loggedInRole == 'parent') {
         if (navigatorKey.currentContext != null) {

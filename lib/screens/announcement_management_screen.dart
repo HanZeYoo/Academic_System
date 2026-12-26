@@ -23,11 +23,40 @@ class _AnnouncementManagementScreenState extends State<AnnouncementManagementScr
   int _visibleCount = _batchSize;
 
   bool get _canManageAnnouncements => widget.role != 'student' && widget.role != 'parent';
+  RealtimeChannel? _announcementsChannel;
 
   @override
   void initState() {
     super.initState();
     _loadData();
+    _subscribeToAnnouncements();
+  }
+
+  void _subscribeToAnnouncements() {
+    try {
+      _announcementsChannel = Supabase.instance.client
+          .channel('announcements_live_${identityHashCode(this)}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'announcements',
+            callback: (_) {
+              if (mounted) _loadData();
+            },
+          )
+          .subscribe();
+    } catch (e) {
+      debugPrint('Announcements realtime subscription skipped: $e');
+    }
+  }
+
+  @override
+  void dispose() {
+    final channel = _announcementsChannel;
+    if (channel != null) {
+      Supabase.instance.client.removeChannel(channel);
+    }
+    super.dispose();
   }
 
   Future<void> _loadData() async {
@@ -355,6 +384,7 @@ class _AnnouncementManagementScreenState extends State<AnnouncementManagementScr
                             'title': 'New Announcement',
                             'body': titleCtrl.text,
                             'token': token,
+                            'data': {'route': 'announcements'},
                           });
                         } catch (e) {
                           print('Push error: $e');

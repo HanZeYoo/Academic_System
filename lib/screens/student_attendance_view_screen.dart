@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:table_calendar/table_calendar.dart';
 import '../database_helper.dart';
 import '../utils/role_theme.dart';
 import '../widgets/show_more_controls.dart';
@@ -19,6 +20,10 @@ class _StudentAttendanceViewScreenState extends State<StudentAttendanceViewScree
   List<String> _schoolYears = [];
   static const int _batchSize = 10;
   int _visibleCount = _batchSize;
+  bool _isCalendarView = false;
+  String _selectedSubjectFilter = 'All Subjects';
+  DateTime _focusedDay = DateTime.now();
+  DateTime _selectedDay = DateTime.now();
   final theme = RoleTheme.studentTheme;
 
   @override
@@ -72,9 +77,53 @@ class _StudentAttendanceViewScreenState extends State<StudentAttendanceViewScree
       );
     }
 
-    final presentCount = _attendanceRecords.where((r) => (r['status'] ?? '').toString().toLowerCase() == 'present').length;
-    final lateCount = _attendanceRecords.where((r) => (r['status'] ?? '').toString().toLowerCase() == 'late').length;
-    final absentCount = _attendanceRecords.where((r) => (r['status'] ?? '').toString().toLowerCase() == 'absent').length;
+    final subjectOptions = <String>[
+      'All Subjects',
+      ...{
+        for (final r in _attendanceRecords)
+          if ((r['class_name']?.toString() ?? '').trim().isNotEmpty)
+            r['class_name'].toString().trim(),
+      }.toList()
+        ..sort(),
+    ];
+    if (!subjectOptions.contains(_selectedSubjectFilter)) {
+      _selectedSubjectFilter = 'All Subjects';
+    }
+
+    final filteredRecords = _selectedSubjectFilter == 'All Subjects'
+        ? _attendanceRecords
+        : _attendanceRecords
+            .where((r) => r['class_name']?.toString().trim() == _selectedSubjectFilter)
+            .toList();
+
+    final presentCount = filteredRecords.where((r) => (r['status'] ?? '').toString().toLowerCase() == 'present').length;
+    final lateCount = filteredRecords.where((r) => (r['status'] ?? '').toString().toLowerCase() == 'late').length;
+    final absentCount = filteredRecords.where((r) => (r['status'] ?? '').toString().toLowerCase() == 'absent').length;
+
+    DateTime? parseDate(dynamic raw) {
+      if (raw == null) return null;
+      final str = raw.toString().trim();
+      final iso = DateTime.tryParse(str);
+      if (iso != null) return DateTime(iso.year, iso.month, iso.day);
+      final slashParts = str.split('/');
+      if (slashParts.length == 3) {
+        final m = int.tryParse(slashParts[0]);
+        final d = int.tryParse(slashParts[1]);
+        final y = int.tryParse(slashParts[2]);
+        if (m != null && d != null && y != null) return DateTime(y, m, d);
+      }
+      return null;
+    }
+
+    final Map<DateTime, List<Map<String, dynamic>>> recordsByDay = {};
+    for (final r in filteredRecords) {
+      final dt = parseDate(r['date']);
+      if (dt != null) {
+        recordsByDay.putIfAbsent(dt, () => []).add(r);
+      }
+    }
+    final selectedDayKey = DateTime(_selectedDay.year, _selectedDay.month, _selectedDay.day);
+    final selectedDayRecords = recordsByDay[selectedDayKey] ?? const [];
 
     return RefreshIndicator(
       color: theme.primary,
@@ -186,6 +235,67 @@ class _StudentAttendanceViewScreenState extends State<StudentAttendanceViewScree
             ),
             const SizedBox(height: 18),
 
+            // Subject Filter + List/Calendar Toggle
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              alignment: WrapAlignment.spaceBetween,
+              children: [
+                if (subjectOptions.length > 1)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: const Color(0xFFE2E8F0)),
+                    ),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        value: _selectedSubjectFilter,
+                        isDense: true,
+                        icon: Icon(Icons.filter_list_rounded, color: theme.primary, size: 18),
+                        style: TextStyle(color: theme.primaryDark, fontSize: 12.5, fontWeight: FontWeight.w600),
+                        onChanged: (val) {
+                          if (val != null) {
+                            setState(() {
+                              _selectedSubjectFilter = val;
+                              _visibleCount = _batchSize;
+                            });
+                          }
+                        },
+                        items: subjectOptions
+                            .map((s) => DropdownMenuItem(value: s, child: Text(s, overflow: TextOverflow.ellipsis)))
+                            .toList(),
+                      ),
+                    ),
+                  ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ChoiceChip(
+                      avatar: Icon(Icons.list_rounded, size: 16, color: !_isCalendarView ? Colors.white : theme.primary),
+                      label: const Text('List'),
+                      selected: !_isCalendarView,
+                      selectedColor: theme.primary,
+                      labelStyle: TextStyle(color: !_isCalendarView ? Colors.white : theme.primaryDark, fontWeight: FontWeight.w600, fontSize: 12),
+                      onSelected: (_) => setState(() => _isCalendarView = false),
+                    ),
+                    const SizedBox(width: 8),
+                    ChoiceChip(
+                      avatar: Icon(Icons.calendar_month_rounded, size: 16, color: _isCalendarView ? Colors.white : theme.primary),
+                      label: const Text('Calendar'),
+                      selected: _isCalendarView,
+                      selectedColor: theme.primary,
+                      labelStyle: TextStyle(color: _isCalendarView ? Colors.white : theme.primaryDark, fontWeight: FontWeight.w600, fontSize: 12),
+                      onSelected: (_) => setState(() => _isCalendarView = true),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+
             // Summary Stats Cards
             LayoutBuilder(
               builder: (context, constraints) {
@@ -263,7 +373,7 @@ class _StudentAttendanceViewScreenState extends State<StudentAttendanceViewScree
             ),
             const SizedBox(height: 22),
 
-            if (_attendanceRecords.isEmpty)
+            if (filteredRecords.isEmpty)
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 24),
@@ -301,11 +411,83 @@ class _StudentAttendanceViewScreenState extends State<StudentAttendanceViewScree
                   ],
                 ),
               )
-            else ...[
-              ...takeVisibleItems(_attendanceRecords, _visibleCount).map((a) => _buildAttendanceCard(a)),
+            else if (_isCalendarView) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: const Color(0xFFE2E8F0)),
+                ),
+                child: TableCalendar<Map<String, dynamic>>(
+                  firstDay: DateTime.utc(2020, 1, 1),
+                  lastDay: DateTime.utc(2032, 12, 31),
+                  focusedDay: _focusedDay,
+                  selectedDayPredicate: (day) => isSameDay(_selectedDay, day),
+                  eventLoader: (day) => recordsByDay[DateTime(day.year, day.month, day.day)] ?? const [],
+                  onDaySelected: (selected, focused) {
+                    setState(() {
+                      _selectedDay = selected;
+                      _focusedDay = focused;
+                    });
+                  },
+                  calendarStyle: CalendarStyle(
+                    selectedDecoration: BoxDecoration(color: theme.primary, shape: BoxShape.circle),
+                    todayDecoration: BoxDecoration(color: theme.primary.withValues(alpha: 0.25), shape: BoxShape.circle),
+                  ),
+                  headerStyle: const HeaderStyle(formatButtonVisible: false, titleCentered: true),
+                  calendarBuilders: CalendarBuilders(
+                    markerBuilder: (context, date, events) {
+                      if (events.isEmpty) return null;
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: events.take(3).map((ev) {
+                          final st = (ev['status'] ?? '').toString().toLowerCase();
+                          final c = st == 'absent'
+                              ? const Color(0xFFEF4444)
+                              : st == 'late'
+                                  ? const Color(0xFFF59E0B)
+                                  : const Color(0xFF10B981);
+                          return Container(
+                            margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(color: c, shape: BoxShape.circle),
+                          );
+                        }).toList(),
+                      );
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Logs for ${_selectedDay.month}/${_selectedDay.day}/${_selectedDay.year}',
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Color(0xFF0F172A)),
+              ),
+              const SizedBox(height: 10),
+              if (selectedDayRecords.isEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(20),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: const Text(
+                    'No attendance logged for this date.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Color(0xFF64748B), fontSize: 13),
+                  ),
+                )
+              else
+                ...selectedDayRecords.map((a) => _buildAttendanceCard(a)),
+            ] else ...[
+              ...takeVisibleItems(filteredRecords, _visibleCount).map((a) => _buildAttendanceCard(a)),
               ShowMoreControls(
                 visibleCount: _visibleCount,
-                totalItems: _attendanceRecords.length,
+                totalItems: filteredRecords.length,
                 step: _batchSize,
                 accentColor: theme.primary,
                 onShowMore: () => setState(() => _visibleCount += _batchSize),

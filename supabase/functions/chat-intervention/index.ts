@@ -1,9 +1,5 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { corsHeaders, requireAuth, handleError } from '../_shared/auth.ts';
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -11,7 +7,18 @@ serve(async (req) => {
   }
 
   try {
+    await requireAuth(req, ['parent', 'teacher', 'admin', 'superadmin', 'principal', 'registrar']);
+
     const { planText, chatHistory, message } = await req.json();
+
+    if (typeof message !== 'string' || !message.trim()) {
+      throw new Error('Message is required.');
+    }
+    if (message.length > 2000) {
+      throw new Error('Message exceeds maximum length of 2000 characters.');
+    }
+    const safePlanText = typeof planText === 'string' ? planText.slice(0, 20000) : '';
+    const safeHistory = Array.isArray(chatHistory) ? chatHistory.slice(-10) : [];
 
     const apiKey = Deno.env.get('GEMINI_API_KEY');
     if (!apiKey) {
@@ -22,7 +29,7 @@ serve(async (req) => {
     const systemInstruction = `You are a helpful, empathetic Academic Advisor AI for a Philippine school. 
 The parent is asking you questions regarding the following Intervention Plan (and raw scores) generated for their child:
 """
-${planText}
+${safePlanText}
 """
 Your goal is to answer their questions clearly, simply, and concisely based on the plan and general educational best practices. 
 
@@ -48,14 +55,12 @@ IMPORTANT FORMATTING RULES:
     contents.push({ role: 'user', parts: [{ text: systemInstruction }] });
     contents.push({ role: 'model', parts: [{ text: 'Understood. I will assist the parent with their child\'s academic intervention plan and will strictly mirror their language: 100% English if they ask in English, and 100% polite Tagalog/Filipino if they ask in Tagalog.' }] });
 
-    // Append actual chat history
-    if (chatHistory && Array.isArray(chatHistory)) {
-      for (const msg of chatHistory) {
-        contents.push({
-          role: msg.role === 'model' ? 'model' : 'user',
-          parts: [{ text: msg.text }]
-        });
-      }
+    // Append actual chat history (capped to last 10 entries)
+    for (const msg of safeHistory) {
+      contents.push({
+        role: msg?.role === 'model' ? 'model' : 'user',
+        parts: [{ text: typeof msg?.text === 'string' ? msg.text.slice(0, 2000) : '' }],
+      });
     }
 
     // Append the new message
@@ -139,9 +144,6 @@ IMPORTANT FORMATTING RULES:
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200 }
     );
   } catch (error) {
-    return new Response(
-      JSON.stringify({ error: error.message }),
-      { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 400 }
-    );
+    return handleError(error, 400);
   }
 });

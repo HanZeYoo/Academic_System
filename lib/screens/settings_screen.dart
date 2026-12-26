@@ -1,17 +1,16 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../database_helper.dart';
+import '../services/grade_calculator_service.dart';
 import '../utils/dialog_utils.dart';
+import '../utils/password_policy.dart';
 import 'school_year_rollover_screen.dart';
 import '../widgets/skeleton_loader.dart';
 
-const List<String> _kQuarters = [
-  '1st Term',
-  '2nd Term',
-  '3rd Term',
-  '4th Term',
-];
+const List<String> _kQuarters = GradeCalculatorService.gradingPeriods;
 
 class SettingsScreen extends StatefulWidget {
   final String username;
@@ -98,6 +97,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _saveNotificationPref(String key, bool val) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(key, val);
+
+    if (key == 'pref_push_notifications' && !kIsWeb) {
+      try {
+        if (!val) {
+          await DatabaseHelper().updateUserFCMToken(widget.username, '');
+        } else {
+          final token = await FirebaseMessaging.instance.getToken();
+          if (token != null && token.trim().isNotEmpty) {
+            await DatabaseHelper().updateUserFCMToken(widget.username, token.trim());
+          }
+        }
+      } catch (e) {
+        debugPrint('Error syncing push notification preference: $e');
+      }
+    }
   }
 
   Future<void> _loadDeadlines() async {
@@ -179,16 +193,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
 
-    if (newPassword != confirmPassword) {
+    final validationError = PasswordPolicy.validateNewPassword(
+      newPassword,
+      confirmPassword: confirmPassword,
+      disallowedPassword: currentPassword,
+    );
+    if (validationError != null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('New password and confirm password do not match!'), backgroundColor: Colors.red),
-      );
-      return;
-    }
-
-    if (newPassword.length < 6) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('New password must be at least 6 characters.'), backgroundColor: Colors.red),
+        SnackBar(content: Text(validationError), backgroundColor: Colors.red),
       );
       return;
     }
@@ -222,7 +234,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
 
     // Update to new password
-    await dbHelper.updatePassword(widget.username, newPassword);
+    try {
+      await dbHelper.updatePassword(widget.username, newPassword);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isLoading = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to update password: ${AestheticDialogs.getCleanErrorMessage(e)}'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+      return;
+    }
 
     if (mounted) setState(() => _isLoading = false);
 

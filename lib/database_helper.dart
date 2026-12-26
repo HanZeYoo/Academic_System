@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
-import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:academic_system/models/ecr_transmutation_model.dart';
+import 'package:academic_system/services/early_warning_service.dart';
 
 class _TimedCacheEntry<T> {
   final T value;
@@ -71,38 +71,23 @@ class DatabaseHelper {
     return sha256.convert(bytes).toString();
   }
 
-  static const String _supabaseUrl = 'https://vslqselpnkpghtpnxryg.supabase.co';
-  static const String _supabasePublishableKey = 'sb_publishable_qAfWW1fw67Xb85gAtWyBZg_sKB-ISaW';
+  /// Invokes the privileged `admin-manage-user` Edge Function (requires authenticated
+  /// teacher/admin JWT verified server-side).
+  Future<void> _invokeAdminManageUser(Map<String, dynamic> body) async {
+    final res = await Supabase.instance.client.functions
+        .invoke('admin-manage-user', body: body)
+        .timeout(const Duration(seconds: 20));
 
-  /// Registers a user in Supabase Auth via REST without replacing the currently
-  /// logged-in user's session (prevents Admin session hijacking).
-  Future<void> _signUpAuthWithoutSessionOverride(
-    String email,
-    String password, {
-    bool throwOnError = false,
-  }) async {
-    try {
-      final resp = await http.post(
-        Uri.parse('$_supabaseUrl/auth/v1/signup'),
-        headers: {
-          'apikey': _supabasePublishableKey,
-          'Content-Type': 'application/json',
-        },
-        body: jsonEncode({'email': email, 'password': password}),
-      );
-      if (resp.statusCode >= 400) {
-        final lower = resp.body.toLowerCase();
-        if (!lower.contains('already registered') && !lower.contains('already exists')) {
-          print('Supabase SignUp Error (${resp.statusCode}): ${resp.body}');
-          if (throwOnError) {
-            throw Exception('Failed to create authentication record (${resp.statusCode}).');
-          }
-        }
-      }
-    } catch (e) {
-      print('Supabase SignUp Error: $e');
-      if (throwOnError) rethrow;
+    if (res.status != 200 || (res.data is Map && res.data['error'] != null)) {
+      final errMsg = (res.data is Map ? res.data['error'] : res.data)?.toString() ??
+          'Request failed (${res.status}).';
+      throw Exception(errMsg);
     }
+  }
+
+  /// Sends a password reset email via Supabase Auth.
+  Future<void> sendPasswordResetEmail(String email) async {
+    await Supabase.instance.client.auth.resetPasswordForEmail(email.trim());
   }
 
   // Add a student
@@ -142,29 +127,33 @@ class DatabaseHelper {
     });
 
     // Auto-create user account for student (without replacing active Admin session)
-    if (email.isNotEmpty) {
-      await _signUpAuthWithoutSessionOverride(email, studentDefaultPassword);
+    if (email.trim().isNotEmpty) {
       try {
-        await Supabase.instance.client.from('users').insert({
-          'username': email,
-          'password': _hashPassword(studentDefaultPassword),
+        await _invokeAdminManageUser({
+          'action': 'create_user',
+          'email': email.trim(),
+          'password': studentDefaultPassword,
           'role': 'student',
+          'mustChangePassword': true,
+          'conflictOnExisting': false,
         });
       } catch (e) {
-        // Ignore if already exists
+        print('Error creating student account: $e');
       }
     }
     // Auto-create user account for parent (without replacing active Admin session)
-    if (parentEmail.isNotEmpty) {
-      await _signUpAuthWithoutSessionOverride(parentEmail, 'parent123');
+    if (parentEmail.trim().isNotEmpty) {
       try {
-        await Supabase.instance.client.from('users').insert({
-          'username': parentEmail,
-          'password': _hashPassword('parent123'),
+        await _invokeAdminManageUser({
+          'action': 'create_user',
+          'email': parentEmail.trim(),
+          'password': 'parent123',
           'role': 'parent',
+          'mustChangePassword': true,
+          'conflictOnExisting': false,
         });
       } catch (e) {
-        // Ignore
+        print('Error creating parent account: $e');
       }
     }
   }
@@ -243,26 +232,17 @@ class DatabaseHelper {
 
   // Generate parent account manually
   Future<void> generateParentAccount(String parentEmail, String parentName, String studentName) async {
-    if (parentEmail.isEmpty) return;
-    
-    // Check if user already exists
-    final existing = await Supabase.instance.client.from('users').select().eq('username', parentEmail).maybeSingle();
-    if (existing != null) {
-      throw Exception('Parent account already exists for this email.');
-    }
+    final cleanEmail = parentEmail.trim();
+    if (cleanEmail.isEmpty) return;
 
-    await _signUpAuthWithoutSessionOverride(parentEmail, 'parent123', throwOnError: true);
-    
-    try {
-      await Supabase.instance.client.from('users').insert({
-        'username': parentEmail,
-        'password': _hashPassword('parent123'),
-        'role': 'parent',
-      });
-    } catch (e) {
-      print('Database Error (Parent users table): $e');
-      throw Exception('Failed to create database record: $e');
-    }
+    await _invokeAdminManageUser({
+      'action': 'create_user',
+      'email': cleanEmail,
+      'password': 'parent123',
+      'role': 'parent',
+      'mustChangePassword': true,
+      'conflictOnExisting': true,
+    });
   }
 
   // Get all users (for user management)
@@ -276,35 +256,34 @@ class DatabaseHelper {
 
   // Create a new admin or staff account
   Future<void> createAdminAccount(String email, String password, {String role = 'admin'}) async {
-    final existing = await Supabase.instance.client
-        .from('users')
-        .select()
-        .eq('username', email)
-        .maybeSingle();
-    if (existing != null) {
-      throw Exception('An account with this email already exists.');
-    }
-
-    await _signUpAuthWithoutSessionOverride(email, password, throwOnError: true);
-
-    try {
-      await Supabase.instance.client.from('users').insert({
-        'username': email,
-        'password': _hashPassword(password),
-        'role': role,
-      });
-    } catch (e) {
-      print('Database Error (Admin users table): $e');
-      throw Exception('Failed to create database record: $e');
-    }
+    await _invokeAdminManageUser({
+      'action': 'create_user',
+      'email': email.trim(),
+      'password': password,
+      'role': role,
+      'mustChangePassword': true,
+      'conflictOnExisting': true,
+    });
+    await logAuditEvent(
+      action: 'USER_CREATED',
+      targetType: 'users',
+      targetId: email.trim(),
+      details: 'Created $role account',
+    );
   }
 
-  // Delete a user account from the users table
+  // Delete a user account from both Supabase Auth and public.users
   Future<void> deleteUser(String username) async {
-    await Supabase.instance.client
-        .from('users')
-        .delete()
-        .eq('username', username);
+    await _invokeAdminManageUser({
+      'action': 'delete_user',
+      'email': username.trim(),
+    });
+    await logAuditEvent(
+      action: 'USER_DELETED',
+      targetType: 'users',
+      targetId: username.trim(),
+      details: 'Deleted user account from Auth and database',
+    );
   }
 
   // ── Grading Deadlines ─────────────────────────────────────────────────────
@@ -359,6 +338,14 @@ class DatabaseHelper {
           .from('grading_deadlines')
           .insert(data);
     }
+    await logAuditEvent(
+      action: 'DEADLINE_UPDATED',
+      targetType: 'grading_deadlines',
+      targetId: '$quarter ($activeYear)',
+      details: extendedUntil != null
+          ? 'Window: $startDate to $endDate (extended until $extendedUntil)'
+          : 'Window: $startDate to $endDate',
+    );
   }
 
   /// Returns true if encoding is currently allowed for the given quarter.
@@ -473,6 +460,12 @@ class DatabaseHelper {
   // Permanently delete a student from the database
   Future<void> permanentlyDeleteStudent(int id) async {
     await Supabase.instance.client.from('students').delete().eq('id', id);
+    await logAuditEvent(
+      action: 'RECORD_DELETED',
+      targetType: 'students',
+      targetId: 'id:$id',
+      details: 'Permanently deleted student record',
+    );
   }
 
   // Get a single student by email (with short-lived TTL cache)
@@ -1066,7 +1059,16 @@ class DatabaseHelper {
       final sid = student['student_id']?.toString() ?? '';
       if (sid.isEmpty) continue;
       studentById.putIfAbsent(sid, () => student);
-      out[sid] = {'average': 'N/A', 'lowest_grade': 100.0};
+      out[sid] = {
+        'average': 'N/A',
+        'lowest_grade': 100.0,
+        'is_at_risk': false,
+        'ew_triggered': false,
+        'risk_badge': 'On-Track',
+        'risk_details': <String>[],
+        'missed_count': 0,
+        'sub_passing_count': 0,
+      };
     }
 
     final studentIds = studentById.keys.toList();
@@ -1254,6 +1256,11 @@ class DatabaseHelper {
       double lowestGrade = 100.0;
       double sumFinals = 0;
       int countFinals = 0;
+      bool anyRuleA = false;
+      bool anyRuleB = false;
+      int totalMissed = 0;
+      int totalSubPassing = 0;
+      final List<String> riskDetails = [];
 
       for (final subj in groupedScores.keys) {
         double sumQ = 0;
@@ -1269,6 +1276,23 @@ class DatabaseHelper {
 
         for (final period in groupedScores[subj]!.keys) {
           final scores = groupedScores[subj]![period]!;
+          final ew = EarlyWarningService.evaluateScores(
+            studentId: sid,
+            studentName: student['name']?.toString() ?? 'Student',
+            subjectCode: subj,
+            gradingPeriod: period,
+            studentScores: scores,
+          );
+          totalMissed += ew.missedCount;
+          totalSubPassing += ew.subPassingCount;
+          if (ew.isRuleATriggered) anyRuleA = true;
+          if (ew.isRuleBTriggered) anyRuleB = true;
+          if (ew.isAtRisk) {
+            for (final d in ew.details) {
+              riskDetails.add('$subj ($period): $d');
+            }
+          }
+
           final setupKey = _assessmentSetupCacheKey(
             subjectCode: subj,
             sectionName: section,
@@ -1362,10 +1386,32 @@ class DatabaseHelper {
         }
       }
 
-      if (countFinals > 0) {
+      final bool ewTriggered = anyRuleA || anyRuleB;
+      final double overallAvg = countFinals > 0 ? (sumFinals / countFinals) : 0.0;
+      final bool hasLowGrade = (countFinals > 0 && overallAvg < 75.0) || lowestGrade < 75.0;
+      final bool isAtRisk = ewTriggered || hasLowGrade;
+
+      String riskBadge = 'On-Track';
+      if (anyRuleA && anyRuleB) {
+        riskBadge = 'At-Risk (Dual Factors)';
+      } else if (anyRuleA) {
+        riskBadge = 'At-Risk (Non-Submission)';
+      } else if (anyRuleB) {
+        riskBadge = 'At-Risk (Sub-Passing)';
+      } else if (hasLowGrade) {
+        riskBadge = 'At-Risk (Low Grade)';
+      }
+
+      if (countFinals > 0 || ewTriggered) {
         out[sid] = {
-          'average': (sumFinals / countFinals).toStringAsFixed(1),
+          'average': countFinals > 0 ? overallAvg.toStringAsFixed(1) : 'N/A',
           'lowest_grade': lowestGrade,
+          'is_at_risk': isAtRisk,
+          'ew_triggered': ewTriggered,
+          'risk_badge': riskBadge,
+          'risk_details': riskDetails,
+          'missed_count': totalMissed,
+          'sub_passing_count': totalSubPassing,
         };
       }
     }
@@ -1810,15 +1856,17 @@ class DatabaseHelper {
       'assigned_section': assignedSection,
     });
     // Automatically create a user account for the teacher (without replacing Admin session)
-    await _signUpAuthWithoutSessionOverride(email, 'teacher123');
     try {
-      await Supabase.instance.client.from('users').insert({
-        'username': email,
-        'password': _hashPassword('teacher123'),
+      await _invokeAdminManageUser({
+        'action': 'create_user',
+        'email': email.trim(),
+        'password': 'teacher123',
         'role': 'teacher',
+        'mustChangePassword': true,
+        'conflictOnExisting': false,
       });
     } catch (e) {
-      // Ignore if exists
+      print('Error creating teacher account: $e');
     }
   }
 
@@ -1971,6 +2019,12 @@ class DatabaseHelper {
   // Permanently delete a teacher
   Future<void> permanentlyDeleteTeacher(int id) async {
     await deleteTeacher(id);
+    await logAuditEvent(
+      action: 'RECORD_DELETED',
+      targetType: 'teachers',
+      targetId: 'id:$id',
+      details: 'Permanently deleted teacher record',
+    );
   }
 
   // ── Retention Policy & Permanent Auto-Purge ──────────────────────────────
@@ -2041,22 +2095,37 @@ class DatabaseHelper {
     return null;
   }
 
-  // Method to update password (updates both public.users and active Supabase Auth user)
+  // Method to update password (synced between Supabase Auth and public.users)
   Future<int> updatePassword(String username, String newPassword) async {
-    final hashedPassword = _hashPassword(newPassword);
-    await Supabase.instance.client.from('users')
-        .update({'password': hashedPassword})
-        .eq('username', username);
+    final cleanEmail = username.trim();
+    final currentAuthEmail = Supabase.instance.client.auth.currentUser?.email?.toLowerCase();
 
-    try {
-      final currentAuthEmail = Supabase.instance.client.auth.currentUser?.email?.toLowerCase();
-      if (currentAuthEmail != null && currentAuthEmail == username.trim().toLowerCase()) {
-        await Supabase.instance.client.auth.updateUser(
-          UserAttributes(password: newPassword),
-        );
-      }
-    } catch (e) {
-      print('Supabase Auth updateUser password error: $e');
+    if (currentAuthEmail != null && currentAuthEmail == cleanEmail.toLowerCase()) {
+      // Self password change: update Auth first (clears must_change_password flag)
+      await Supabase.instance.client.auth.updateUser(
+        UserAttributes(
+          password: newPassword,
+          data: {'must_change_password': false},
+        ),
+      );
+      final hashedPassword = _hashPassword(newPassword);
+      await Supabase.instance.client
+          .from('users')
+          .update({'password': hashedPassword})
+          .ilike('username', cleanEmail);
+    } else {
+      // Admin reset for another user: delegate to service_role Edge Function
+      await _invokeAdminManageUser({
+        'action': 'reset_password',
+        'email': cleanEmail,
+        'newPassword': newPassword,
+      });
+      await logAuditEvent(
+        action: 'PASSWORD_RESET',
+        targetType: 'users',
+        targetId: cleanEmail,
+        details: 'Admin initiated password reset (must_change_password enabled)',
+      );
     }
     return 1;
   }
@@ -2517,6 +2586,142 @@ class DatabaseHelper {
     await Supabase.instance.client.from('notifications').update({'status': 'Read'}).eq('id', id);
   }
 
+  Future<void> markAllNotificationsAsRead(String username) async {
+    await Supabase.instance.client
+        .from('notifications')
+        .update({'status': 'Read'})
+        .eq('receiver_username', username)
+        .neq('status', 'Read');
+  }
+
+  // ── Audit Logs (Immutable Activity Trail) ─────────────────────────────────
+
+  Future<void> logAuditEvent({
+    required String action,
+    required String targetType,
+    String? targetId,
+    String? details,
+    String? actorEmail,
+  }) async {
+    try {
+      final client = _tryGetSupabaseClient();
+      if (client == null) return;
+      final email = (actorEmail?.trim().isNotEmpty == true)
+          ? actorEmail!.trim()
+          : (client.auth.currentUser?.email ?? 'system');
+
+      String role = '';
+      if (email != 'system') {
+        try {
+          final row = await client
+              .from('users')
+              .select('role')
+              .ilike('username', email)
+              .limit(1)
+              .maybeSingle();
+          role = row?['role']?.toString() ?? '';
+        } catch (_) {}
+      }
+
+      await client.from('audit_logs').insert({
+        'actor_email': email,
+        'actor_role': role,
+        'action': action,
+        'target_type': targetType,
+        'target_id': targetId,
+        'details': details,
+      });
+    } catch (e) {
+      // Never block primary user flow if audit_logs table is not yet created.
+      print('Audit log skipped ($action): $e');
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> getAuditLogs({
+    int limit = 200,
+    String? actionFilter,
+  }) async {
+    var query = Supabase.instance.client.from('audit_logs').select();
+    if (actionFilter != null && actionFilter.isNotEmpty && actionFilter != 'All') {
+      query = query.ilike('action', '%$actionFilter%');
+    }
+    final results = await query.order('created_at', ascending: false).limit(limit);
+    return List<Map<String, dynamic>>.from(results);
+  }
+
+  // ── AI Intervention Plans (Persistent Tracking) ───────────────────────────
+
+  Future<int?> saveInterventionPlan({
+    required String studentId,
+    required String studentEmail,
+    required String studentName,
+    required String parentEmail,
+    required String schoolYear,
+    required String gradingPeriod,
+    required String riskLevel,
+    required String planText,
+  }) async {
+    try {
+      final res = await Supabase.instance.client
+          .from('intervention_plans')
+          .insert({
+            'student_id': studentId,
+            'student_email': studentEmail,
+            'student_name': studentName,
+            'parent_email': parentEmail,
+            'school_year': schoolYear,
+            'grading_period': gradingPeriod,
+            'risk_level': riskLevel,
+            'plan_text': planText,
+            'status': 'Pending',
+          })
+          .select('id')
+          .single();
+      return (res['id'] as num?)?.toInt();
+    } catch (e) {
+      print('Note: intervention_plans insert skipped: $e');
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> getLatestInterventionPlan({
+    required String studentEmail,
+    required String schoolYear,
+    required String gradingPeriod,
+  }) async {
+    try {
+      final results = await Supabase.instance.client
+          .from('intervention_plans')
+          .select()
+          .eq('student_email', studentEmail)
+          .eq('school_year', schoolYear)
+          .eq('grading_period', gradingPeriod)
+          .order('created_at', ascending: false)
+          .limit(1);
+      if (results.isNotEmpty) {
+        return Map<String, dynamic>.from(results.first);
+      }
+      return null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  Future<bool> updateInterventionPlanStatus(int id, String status) async {
+    try {
+      await Supabase.instance.client.from('intervention_plans').update({
+        'status': status,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+        if (status == 'Acknowledged')
+          'acknowledged_at': DateTime.now().toUtc().toIso8601String(),
+      }).eq('id', id);
+      return true;
+    } catch (e) {
+      print('Note: intervention_plans status update skipped: $e');
+      return false;
+    }
+  }
+
   // --- Remarks Methods ---
   Future<void> saveStudentRemark(String studentId, String subjectCode, String gradingPeriod, String remark) async {
     final existing = await Supabase.instance.client.from('student_remarks')
@@ -2774,6 +2979,12 @@ class DatabaseHelper {
       }));
     }
     invalidateStudentCache();
+    await logAuditEvent(
+      action: 'SCHOOL_YEAR_ROLLOVER',
+      targetType: 'school_years',
+      targetId: newSchoolYear,
+      details: 'Executed year-end rollover into $newSchoolYear',
+    );
   }
 
   /// Enroll a student (set enrollment_status = 'Enrolled')
@@ -3276,6 +3487,15 @@ class DatabaseHelper {
           print('Note: pruning stale scores chunk error: $e');
         }
       }
+    }
+
+    if (savedCount > 0 && scoreList.isNotEmpty) {
+      await logAuditEvent(
+        action: 'SCORE_ENCODED',
+        targetType: 'scores',
+        targetId: '$subjectCode - $sectionName ($gradingPeriod)',
+        details: 'Saved $savedCount score record(s)',
+      );
     }
 
     return savedCount;

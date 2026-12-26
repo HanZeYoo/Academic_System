@@ -10,9 +10,12 @@ import 'student_attendance_view_screen.dart';
 import 'shared_profile_screen.dart';
 
 import '../database_helper.dart';
+import '../services/early_warning_service.dart';
+import '../services/grade_calculator_service.dart';
 import '../utils/avatar_utils.dart';
 import '../utils/dialog_utils.dart';
 import '../utils/role_theme.dart';
+import '../utils/schedule_utils.dart';
 import '../widgets/skeleton_loader.dart';
 
 class StudentDashboardScreen extends StatefulWidget {
@@ -29,10 +32,14 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
   String _gradeLevel = '';
   String _sectionName = '';
   String _studentId = '';
+  String _activeSchoolYear = '';
+  String _selectedPeriod = '1st Term';
+  int _uniqueSubjectCount = 0;
   String? _profilePicture;
   bool _isLoading = true;
   List<Map<String, dynamic>> _schedule = [];
   List<Map<String, dynamic>> _subjectGrades = [];
+  List<Map<String, dynamic>> _atRiskAlerts = [];
   double _overallAverage = 0.0;
   double _attendancePercentage = 0.0;
   bool _hasAttendance = false;
@@ -50,16 +57,22 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
     try {
       final dbHelper = DatabaseHelper();
     
-      // Fetch Name & Details
-      final student = await dbHelper.getStudentByEmail(widget.username);
+      // Fetch Name & Details + Active School Year concurrently
+      final headerResults = await Future.wait([
+        dbHelper.getStudentByEmail(widget.username),
+        dbHelper.getActiveSchoolYear(),
+      ]);
+      final student = headerResults[0] as Map<String, dynamic>?;
+      final activeYear = headerResults[1] as String;
       final gradeLevel = student?['grade_level']?.toString() ?? '';
       final sectionName = student?['section']?.toString() ?? '';
       final sid = student?['student_id']?.toString() ?? '';
-      const gradingPeriod = '1st Term'; // Assuming first quarter for dashboard view
+      final gradingPeriod = _selectedPeriod;
 
       _gradeLevel = gradeLevel;
       _sectionName = sectionName;
       _studentId = sid;
+      _activeSchoolYear = activeYear;
 
       if (student != null && student['name'] != null) {
         _studentName = student['name'];
@@ -98,6 +111,7 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
       }
 
       _subjectGrades.clear();
+      _atRiskAlerts.clear();
       double sumOfAverages = 0.0;
       int validSubjects = 0;
 
@@ -107,6 +121,7 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
         String code = s['subject_code'] ?? 'Unknown';
         uniqueSubjects[code] = s;
       }
+      _uniqueSubjectCount = uniqueSubjects.length;
 
       // Pre-fetch setups & transmutation tables concurrently for subjects that have scores
       final periodAliases = DatabaseHelper.getPeriodAliases(gradingPeriod);
@@ -153,76 +168,39 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
         }
 
         // Filter scores
-        var subjectScores = scores.where((s) => s['subject_code'] == subjectCode && periodAliases.contains(s['grading_period']?.toString())).toList();
-        
-        double grade = 0.0;
+        var subjectScores = scores
+            .where((s) =>
+                s['subject_code'] == subjectCode &&
+                periodAliases.contains(s['grading_period']?.toString()))
+            .toList();
 
-        if (subjectScores.isNotEmpty) {
-          final setup = setupsByCode[subjectCode];
-          final transTable = transByCode[subjectCode];
+        final result = GradeCalculatorService.computeSubjectGrade(
+          subjectScores: subjectScores,
+          setup: setupsByCode[subjectCode],
+          transTable: transByCode[subjectCode],
+          classAttendancePct: classAttendancePct,
+        );
+        final double grade = result.finalGrade;
 
-          if (setup != null) {
-            double earned = 0.0;
-            double totalWeight = 0.0;
-            final wWW = (setup['ww_weight'] as num?)?.toDouble() ?? 30;
-            final wPT = (setup['pt_weight'] as num?)?.toDouble() ?? 50;
-            final wTE = (setup['te_weight'] as num?)?.toDouble() ?? 20;
-            final wAttendance = (setup['attendance_weight'] as num?)?.toDouble() ?? 0;
-
-            double categoryAvg(String cat) {
-              int maxItems = 999;
-              if (cat.toLowerCase() == 'written works') maxItems = (setup['ww_items'] as num?)?.toInt() ?? 999;
-              else if (cat.toLowerCase() == 'performance tasks') maxItems = (setup['pt_items'] as num?)?.toInt() ?? 999;
-              else if (cat.toLowerCase() == 'term exams') maxItems = (setup['te_items'] as num?)?.toInt() ?? 999;
-
-              var filtered = subjectScores.where((r) {
-                final itemCat = r['category']?.toString() ?? '';
-                final itemLabel = r['item_label']?.toString() ?? '';
-                if (itemCat != cat) return false;
-                int? num = int.tryParse(itemLabel.replaceAll(RegExp(r'[^0-9]'), ''));
-                if (num != null && num > maxItems) return false;
-                return true;
-              }).toList();
-
-              if (filtered.isEmpty) return -1.0;
-              double t = 0, m = 0;
-              for (var r in filtered) {
-                t += (r['score'] as num?)?.toDouble() ?? 0;
-                m += (r['total_score'] as num?)?.toDouble() ?? 0;
-              }
-              if (m == 0) return 0.0;
-              return (t / m) * 100;
-            }
-
-            final wwAvg = categoryAvg('Written Works');
-            if (wwAvg >= 0 && wWW > 0) { earned += wwAvg * (wWW / 100); totalWeight += (wWW / 100); }
-            final ptAvg = categoryAvg('Performance Tasks');
-            if (ptAvg >= 0 && wPT > 0) { earned += ptAvg * (wPT / 100); totalWeight += (wPT / 100); }
-            final teAvg = categoryAvg('Term Exams');
-            if (teAvg >= 0 && wTE > 0) { earned += teAvg * (wTE / 100); totalWeight += (wTE / 100); }
-            
-            if (wAttendance > 0) { earned += classAttendancePct * (wAttendance / 100); totalWeight += (wAttendance / 100); }
-
-            if (totalWeight > 0) {
-              double initialGrade = earned / totalWeight;
-              grade = dbHelper.transmuteGrade(initialGrade, customTable: transTable);
-            } else {
-              grade = 0.0;
-            }
-          } else {
-            double total = 0, max = 0;
-            for (final r in subjectScores) {
-              total += (r['score'] as num?)?.toDouble() ?? 0;
-              max += (r['total_score'] as num?)?.toDouble() ?? 0;
-            }
-            if (max > 0) {
-              double initialGrade = (total / max) * 100;
-              grade = dbHelper.transmuteGrade(initialGrade, customTable: transTable);
-            }
-          }
-
+        if (result.hasScores) {
           sumOfAverages += grade;
           validSubjects++;
+        }
+
+        final ew = EarlyWarningService.evaluateScores(
+          studentId: _studentId,
+          studentName: _studentName,
+          subjectCode: subjectCode,
+          gradingPeriod: gradingPeriod,
+          studentScores: subjectScores,
+        );
+        if (ew.isAtRisk || (result.hasScores && grade < 75.0)) {
+          _atRiskAlerts.add({
+            'subject': subjectName,
+            'badge': ew.isAtRisk ? ew.shortBadgeText : 'At-Risk (Low Grade)',
+            'missed': ew.missedCount,
+            'subPassing': ew.subPassingCount,
+          });
         }
 
         String status = 'N/A';
@@ -668,6 +646,7 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
             LayoutBuilder(
               builder: (context, constraints) {
                 final isNarrow = constraints.maxWidth < 600;
+                final subjectLabel = '$_uniqueSubjectCount ${_uniqueSubjectCount == 1 ? 'Subject' : 'Subjects'}';
                 return isNarrow
                     ? Column(
                         children: [
@@ -675,7 +654,7 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
                           const SizedBox(height: 10),
                           _buildOverviewCard('Attendance Rate', _attendancePercentage > 0 || _hasAttendance ? '${_attendancePercentage.toStringAsFixed(0)}%' : 'N/A', Icons.check_circle_rounded, const Color(0xFF059669)),
                           const SizedBox(height: 10),
-                          _buildOverviewCard('Enrolled Subjects', '${_schedule.length} Subjects', Icons.menu_book_rounded, const Color(0xFF0284C7)),
+                          _buildOverviewCard('Enrolled Subjects', subjectLabel, Icons.menu_book_rounded, const Color(0xFF0284C7)),
                         ],
                       )
                     : Row(
@@ -684,80 +663,203 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
                           const SizedBox(width: 14),
                           Expanded(child: _buildOverviewCard('Attendance Rate', _attendancePercentage > 0 || _hasAttendance ? '${_attendancePercentage.toStringAsFixed(0)}%' : 'N/A', Icons.check_circle_rounded, const Color(0xFF059669))),
                           const SizedBox(width: 14),
-                          Expanded(child: _buildOverviewCard('Enrolled Subjects', '${_schedule.length} Subjects', Icons.menu_book_rounded, const Color(0xFF0284C7))),
+                          Expanded(child: _buildOverviewCard('Enrolled Subjects', subjectLabel, Icons.menu_book_rounded, const Color(0xFF0284C7))),
                         ],
                       );
               },
             ),
             const SizedBox(height: 24),
 
+            // 2B. Early Warning Self-Monitoring Alert Banner
+            if (_atRiskAlerts.isNotEmpty) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: const Color(0xFFFECACA)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: const BoxDecoration(
+                            color: Color(0xFFFEE2E2),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(Icons.warning_amber_rounded, color: Color(0xFFDC2626), size: 20),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Academic Attention Needed (${_atRiskAlerts.length} ${_atRiskAlerts.length == 1 ? 'subject' : 'subjects'})',
+                            style: const TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF991B1B),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ..._atRiskAlerts.take(3).map((a) => Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Text(
+                            '• ${a['subject']}: ${a['badge']}'
+                            '${(a['missed'] as int) > 0 ? ' (${a['missed']} missed)' : ''}'
+                            '${(a['subPassing'] as int) > 0 ? ' (${a['subPassing']} sub-75)' : ''}',
+                            style: const TextStyle(fontSize: 12.5, color: Color(0xFF7F1D1D)),
+                          ),
+                        )),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: () => _onMenuTap('My Grades'),
+                        icon: const Icon(Icons.arrow_forward_rounded, size: 15, color: Color(0xFFDC2626)),
+                        label: const Text(
+                          'Review My Grades',
+                          style: TextStyle(color: Color(0xFFDC2626), fontWeight: FontWeight.bold, fontSize: 12.5),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
+            ],
+
             // 3. My Subjects
             _buildMySubjectsSection(),
             const SizedBox(height: 24),
 
-            // 4. Today's Schedule
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Today\'s Class Schedule',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFF0F172A),
-                  ),
-                ),
-                if (_schedule.isNotEmpty)
-                  TextButton.icon(
-                    onPressed: () => _onMenuTap('Class Schedule'),
-                    icon: const Icon(Icons.arrow_forward_rounded, size: 14),
-                    label: const Text('Full Timetable'),
-                    style: TextButton.styleFrom(
-                      foregroundColor: RoleTheme.studentTheme.primary,
-                      textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
-                    ),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            if (_schedule.isEmpty)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: const Color(0xFFE2E8F0)),
-                ),
-                child: Column(
+            // 4. Today's Schedule (filtered by current weekday & live ongoing highlight)
+            Builder(
+              builder: (context) {
+                final now = DateTime.now();
+                final todayName = ScheduleUtils.weekdayName(now.weekday);
+                final todaySchedule = _schedule
+                    .where((c) => ScheduleUtils.isScheduledForWeekday(
+                        c['schedule']?.toString(), now.weekday))
+                    .toList();
+
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: const BoxDecoration(
-                        color: Color(0xFFF1F5F9),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.calendar_today_rounded, size: 32, color: Color(0xFF94A3B8)),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Flexible(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Flexible(
+                                child: Text(
+                                  'Today\'s Class Schedule',
+                                  style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF0F172A),
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: RoleTheme.studentTheme.primary.withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(10),
+                                ),
+                                child: Text(
+                                  todayName,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: RoleTheme.studentTheme.primary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (_schedule.isNotEmpty)
+                          TextButton.icon(
+                            onPressed: () => _onMenuTap('Class Schedule'),
+                            icon: const Icon(Icons.arrow_forward_rounded, size: 14),
+                            label: const Text('Full Timetable'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: RoleTheme.studentTheme.primary,
+                              textStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                      ],
                     ),
                     const SizedBox(height: 12),
-                    const Text('No classes scheduled for today', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF334155))),
-                    const SizedBox(height: 4),
-                    const Text('Enjoy your free period or check your full timetable schedule.', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12)),
+                    if (todaySchedule.isEmpty)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 20),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: const Color(0xFFE2E8F0)),
+                        ),
+                        child: Column(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(16),
+                              decoration: const BoxDecoration(
+                                color: Color(0xFFF1F5F9),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(Icons.calendar_today_rounded, size: 32, color: Color(0xFF94A3B8)),
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              'No classes scheduled for $todayName',
+                              style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF334155)),
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              'Enjoy your free day or view your full weekly timetable.',
+                              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+                            ),
+                            if (_schedule.isNotEmpty) ...[
+                              const SizedBox(height: 10),
+                              TextButton.icon(
+                                onPressed: () => _onMenuTap('Class Schedule'),
+                                icon: const Icon(Icons.schedule_rounded, size: 16),
+                                label: const Text('View Class Schedule'),
+                              ),
+                            ],
+                          ],
+                        ),
+                      )
+                    else
+                      ...todaySchedule.map((classData) {
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 10.0),
+                          child: _buildScheduleCard(
+                            classData['time'] ?? 'TBA',
+                            classData['subject_name'] ?? 'Unknown Subject',
+                            classData['room'] ?? 'TBA',
+                            isOngoing: ScheduleUtils.isTimeRangeOngoing(
+                              classData['time']?.toString(),
+                              now,
+                            ),
+                          ),
+                        );
+                      }),
                   ],
-                ),
-              )
-            else
-              ..._schedule.map((classData) {
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 10.0),
-                  child: _buildScheduleCard(
-                    classData['time'] ?? 'TBA',
-                    classData['subject_name'] ?? 'Unknown Subject',
-                    classData['room'] ?? 'TBA',
-                    isOngoing: false,
-                  ),
                 );
-              }),
+              },
+            ),
             const SizedBox(height: 20),
           ],
         ),
@@ -861,9 +963,9 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
                             color: Colors.white.withValues(alpha: 0.15),
                             borderRadius: BorderRadius.circular(12),
                           ),
-                          child: const Text(
-                            'SY 2026-2027',
-                            style: TextStyle(
+                          child: Text(
+                            _activeSchoolYear.isNotEmpty ? _activeSchoolYear : 'Active S.Y.',
+                            style: const TextStyle(
                               color: Colors.white,
                               fontSize: 11,
                               fontWeight: FontWeight.w600,
@@ -925,17 +1027,41 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
                             ),
                           ),
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
                           decoration: BoxDecoration(
                             color: Colors.white.withValues(alpha: 0.2),
                             borderRadius: BorderRadius.circular(8),
                           ),
-                          child: const Text(
-                            '1st Term Active',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              value: _selectedPeriod,
+                              isDense: true,
+                              dropdownColor: RoleTheme.studentTheme.drawerBackground,
+                              icon: const Icon(Icons.arrow_drop_down_rounded, color: Colors.white, size: 16),
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                              ),
+                              onChanged: (val) {
+                                if (val != null && val != _selectedPeriod) {
+                                  setState(() => _selectedPeriod = val);
+                                  _fetchDashboardData();
+                                }
+                              },
+                              items: GradeCalculatorService.gradingPeriods
+                                  .map((p) => DropdownMenuItem(
+                                        value: p,
+                                        child: Text(
+                                          p,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ))
+                                  .toList(),
                             ),
                           ),
                         ),

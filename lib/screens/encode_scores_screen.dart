@@ -9,6 +9,7 @@ import '../utils/dialog_utils.dart';
 import '../utils/avatar_utils.dart';
 import '../services/early_warning_service.dart';
 import 'ecr_import_screen.dart';
+import 'parent_notification_screen.dart';
 import '../widgets/skeleton_loader.dart';
 
 class EncodeScoresScreen extends StatefulWidget {
@@ -704,17 +705,112 @@ class _EncodeScoresScreenState extends State<EncodeScoresScreen> {
 
     final atRiskList = ewResults.values.where((r) => r.isAtRisk).toList();
 
-    String alertMsg = 'Student scores have been recorded successfully.';
-    if (atRiskList.isNotEmpty) {
-      alertMsg += '\n\nAcademic Notice: ${atRiskList.length} student(s) currently flagged as at-risk. Please check the Academic Evaluation dashboard for early intervention details.';
-    }
-
     if (mounted) {
-      AestheticDialogs.showSuccessDialog(
-        context,
-        title: 'Scores Saved',
-        message: alertMsg,
-      );
+      if (atRiskList.isNotEmpty) {
+        final preview = atRiskList.take(5).toList();
+        final first = preview.first;
+        final draftMsg =
+            'Dear Parent, ${first.studentName} was flagged as ${first.shortBadgeText} in $subjectName ($section) ($_selectedPeriod):\n'
+            '• ${first.details.join('\n• ')}\n\nPlease contact the subject teacher to plan early intervention support.';
+        showDialog(
+          context: context,
+          builder: (dialogCtx) => AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            title: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFEE2E2),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(Icons.warning_amber_rounded, color: Color(0xFFDC2626), size: 22),
+                ),
+                const SizedBox(width: 10),
+                const Expanded(
+                  child: Text(
+                    'Scores Saved • At-Risk Alert',
+                    style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Student scores have been recorded successfully. ${atRiskList.length} student(s) triggered the SO1 Early Warning module:',
+                    style: const TextStyle(fontSize: 13, color: Color(0xFF334155), height: 1.4),
+                  ),
+                  const SizedBox(height: 12),
+                  ...preview.map((r) => Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.circle, size: 7, color: Color(0xFFDC2626)),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${r.studentName} — ${r.shortBadgeText}',
+                                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Color(0xFF0F172A)),
+                              ),
+                            ),
+                          ],
+                        ),
+                      )),
+                  if (atRiskList.length > 5)
+                    Text(
+                      '...and ${atRiskList.length - 5} more student(s).',
+                      style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogCtx),
+                child: const Text('Done'),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFDC2626),
+                  foregroundColor: Colors.white,
+                ),
+                icon: const Icon(Icons.campaign_rounded, size: 17),
+                label: const Text('Notify Parents'),
+                onPressed: () {
+                  Navigator.pop(dialogCtx);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => Scaffold(
+                        appBar: AppBar(
+                          title: const Text('Notify Parent'),
+                          backgroundColor: const Color(0xFF0F52BA),
+                          foregroundColor: Colors.white,
+                        ),
+                        body: ParentNotificationScreen(
+                          username: widget.username,
+                          initialStudentId: first.studentId,
+                          initialMessage: draftMsg,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
+        );
+      } else {
+        AestheticDialogs.showSuccessDialog(
+          context,
+          title: 'Scores Saved',
+          message: 'Student scores have been recorded successfully.',
+        );
+      }
     }
   }
 

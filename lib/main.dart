@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -6,6 +7,7 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'firebase_options.dart';
 import 'services/push_notification_service.dart';
 import 'screens/landing_screen.dart';
+import 'screens/force_change_password_screen.dart';
 
 import 'package:flutter/foundation.dart';
 
@@ -52,8 +54,44 @@ void main() async {
   runApp(const MyApp());
 }
 
-class MyApp extends StatelessWidget {
+class MyApp extends StatefulWidget {
   const MyApp({super.key});
+
+  @override
+  State<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> {
+  StreamSubscription<AuthState>? _authSubscription;
+
+  @override
+  void initState() {
+    super.initState();
+    try {
+      _authSubscription = Supabase.instance.client.auth.onAuthStateChange.listen((data) {
+        if (data.event == AuthChangeEvent.passwordRecovery) {
+          final email = data.session?.user.email ?? '';
+          navigatorKey.currentState?.push(
+            MaterialPageRoute(
+              builder: (_) => ForceChangePasswordScreen(
+                username: email,
+                role: '',
+                isRecovery: true,
+              ),
+            ),
+          );
+        }
+      });
+    } catch (_) {
+      // Supabase may not be initialized in unit/widget tests.
+    }
+  }
+
+  @override
+  void dispose() {
+    _authSubscription?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {

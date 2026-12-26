@@ -1,9 +1,5 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { corsHeaders, requireAuth, handleError } from '../_shared/auth.ts';
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -11,6 +7,8 @@ serve(async (req) => {
   }
 
   try {
+    await requireAuth(req, ['parent', 'teacher', 'admin', 'superadmin', 'principal', 'registrar']);
+
     const {
       studentName,
       gradeLevel,
@@ -22,6 +20,10 @@ serve(async (req) => {
       riskLevel,
       subjectGrades,
     } = await req.json();
+
+    if (!Array.isArray(subjectGrades)) {
+      throw new Error('subjectGrades must be an array');
+    }
 
     const apiKey = Deno.env.get('GEMINI_API_KEY');
     if (!apiKey) {
@@ -167,11 +169,7 @@ IMPORTANT: Do not copy the bracketed text. Keep the entire response concise and 
       JSON.stringify({ success: true, plan: planText }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 200 }
     );
-  } catch (error: any) {
-    console.error('generate-intervention error:', error);
-    return new Response(
-      JSON.stringify({ error: error.message ?? 'Unknown error' }),
-      { headers: { ...corsHeaders, 'Content-Type': 'application/json' }, status: 400 }
-    );
+  } catch (error: unknown) {
+    return handleError(error, 400);
   }
 });

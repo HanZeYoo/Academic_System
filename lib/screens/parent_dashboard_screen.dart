@@ -9,6 +9,8 @@ import 'login_screen.dart';
 import 'settings_screen.dart';
 import 'announcement_management_screen.dart';
 import '../database_helper.dart';
+import '../services/grade_calculator_service.dart';
+import '../services/report_service.dart';
 import '../utils/dialog_utils.dart';
 import '../utils/role_theme.dart';
 import '../utils/avatar_utils.dart';
@@ -42,11 +44,17 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
 
   String? _selectedSchoolYear;
   List<String> _schoolYears = [];
+  String _selectedPeriod = '1st Term';
 
   // Intervention Plan state
   bool _isGeneratingPlan = false;
   String _interventionPlanText = '';
+  int? _interventionPlanId;
+  String _interventionStatus = 'Pending';
+  bool _isUpdatingInterventionStatus = false;
   bool _isInterventionExpanded = false;
+  bool _isExportingSf9 = false;
+  RealtimeChannel? _notificationsChannel;
   
   // AI Chat State
   List<Map<String, String>> _chatHistory = [];
@@ -54,8 +62,16 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
   final ScrollController _interventionScrollController = ScrollController();
   bool _isChatLoading = false;
 
+  int get _unreadNotificationCount => _dbNotifications
+      .where((n) => (n['status']?.toString().toLowerCase() ?? 'sent') != 'read')
+      .length;
+
   @override
   void dispose() {
+    final channel = _notificationsChannel;
+    if (channel != null) {
+      Supabase.instance.client.removeChannel(channel);
+    }
     _chatController.dispose();
     _interventionScrollController.dispose();
     super.dispose();
@@ -69,6 +85,30 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     }
     _fetchParentAndChildrenData();
     _fetchDatabaseNotifications();
+    _subscribeToNotifications();
+  }
+
+  void _subscribeToNotifications() {
+    try {
+      _notificationsChannel = Supabase.instance.client
+          .channel('parent_notifications_${identityHashCode(this)}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.all,
+            schema: 'public',
+            table: 'notifications',
+            filter: PostgresChangeFilter(
+              type: PostgresChangeFilterType.eq,
+              column: 'receiver_username',
+              value: widget.username,
+            ),
+            callback: (_) {
+              if (mounted) _fetchDatabaseNotifications();
+            },
+          )
+          .subscribe();
+    } catch (e) {
+      debugPrint('Parent notifications realtime skipped: $e');
+    }
   }
 
   Future<void> _fetchDatabaseNotifications() async {
@@ -135,7 +175,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     final studentEmail = student['email'] ?? '';
     final gradeLevel = student['grade_level'] ?? '';
     final sectionName = student['section'] ?? '';
-    const gradingPeriod = '1st Term';
+    final gradingPeriod = _selectedPeriod;
 
     final childResults = await Future.wait([
       dbHelper.getStudentSchedule(studentEmail),
@@ -212,109 +252,20 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               s['subject_code'] == subjectCode &&
               periodAliases.contains(s['grading_period']?.toString()))
           .toList();
-      double grade = 0.0;
-      double? finalWwAvg;
-      double? finalPtAvg;
-      double? finalTeAvg;
-      List<Map<String, dynamic>> activeSubjectScores = subjectScores;
 
-      if (subjectScores.isNotEmpty) {
-        final setup = setupsByCode[subjectCode];
-        final transTable = transByCode[subjectCode];
+      final result = GradeCalculatorService.computeSubjectGrade(
+        subjectScores: subjectScores,
+        setup: setupsByCode[subjectCode],
+        transTable: transByCode[subjectCode],
+        classAttendancePct: classAttendancePct,
+      );
+      final double grade = result.finalGrade;
+      final double? finalWwAvg = result.wwAvg;
+      final double? finalPtAvg = result.ptAvg;
+      final double? finalTeAvg = result.teAvg;
+      final List<Map<String, dynamic>> activeSubjectScores = result.activeScores;
 
-        if (setup != null) {
-          final Set<String> activeLabels = {};
-          void addLabels(dynamic data, int count, String prefix) {
-            if (data != null && data is String) {
-              try {
-                final decoded = jsonDecode(data);
-                if (decoded is List && decoded.isNotEmpty) {
-                  activeLabels.addAll(decoded.map((e) => e.toString()));
-                  return;
-                }
-              } catch (_) {}
-            } else if (data is List && data.isNotEmpty) {
-              activeLabels.addAll(data.map((e) => e.toString()));
-              return;
-            }
-            for (int i = 1; i <= count; i++) {
-              activeLabels.add('$prefix $i');
-            }
-          }
-
-          final wwCount = (setup['ww_items'] as num?)?.toInt() ?? 10;
-          final ptCount = (setup['pt_items'] as num?)?.toInt() ?? 10;
-          final teCount = (setup['te_items'] as num?)?.toInt() ?? 1;
-
-          addLabels(setup['ww_labels'], wwCount, 'Written Works');
-          addLabels(setup['pt_labels'], ptCount, 'Performance Tasks');
-          addLabels(setup['te_labels'], teCount, 'Term Exams');
-
-          if (activeLabels.isNotEmpty) {
-            activeSubjectScores = subjectScores.where((r) {
-              final label = r['item_label']?.toString() ?? '';
-              if (activeLabels.contains(label)) return true;
-              final num = int.tryParse(label.replaceAll(RegExp(r'[^0-9]'), ''));
-              final cat = r['category']?.toString().toLowerCase() ?? '';
-              if (num != null) {
-                if (cat.contains('written') && num <= wwCount) return true;
-                if (cat.contains('performance') && num <= ptCount) return true;
-                if (cat.contains('exam') && num <= teCount) return true;
-              }
-              return false;
-            }).toList();
-          }
-
-          double earned = 0.0;
-          double totalWeight = 0.0;
-          final wWW = (setup['ww_weight'] as num?)?.toDouble() ?? 30;
-          final wPT = (setup['pt_weight'] as num?)?.toDouble() ?? 50;
-          final wTE = (setup['te_weight'] as num?)?.toDouble() ?? 20;
-          final wAttendance = (setup['attendance_weight'] as num?)?.toDouble() ?? 0;
-
-          double categoryAvg(String cat) {
-            var filtered = activeSubjectScores.where((r) {
-              final itemCat = r['category']?.toString() ?? '';
-              return itemCat.toLowerCase() == cat.toLowerCase();
-            }).toList();
-
-            if (filtered.isEmpty) return -1.0;
-            double t = 0, m = 0;
-            for (var r in filtered) {
-              t += (r['score'] as num?)?.toDouble() ?? 0;
-              m += (r['total_score'] as num?)?.toDouble() ?? 0;
-            }
-            if (m == 0) return 0.0;
-            return (t / m) * 100;
-          }
-
-          final wwAvg = categoryAvg('Written Works');
-          if (wwAvg >= 0 && wWW > 0) { earned += wwAvg * (wWW / 100); totalWeight += (wWW / 100); finalWwAvg = wwAvg; }
-          final ptAvg = categoryAvg('Performance Tasks');
-          if (ptAvg >= 0 && wPT > 0) { earned += ptAvg * (wPT / 100); totalWeight += (wPT / 100); finalPtAvg = ptAvg; }
-          final teAvg = categoryAvg('Term Exams');
-          if (teAvg >= 0 && wTE > 0) { earned += teAvg * (wTE / 100); totalWeight += (wTE / 100); finalTeAvg = teAvg; }
-          
-          if (wAttendance > 0) { earned += classAttendancePct * (wAttendance / 100); totalWeight += (wAttendance / 100); }
-
-          if (totalWeight > 0) {
-            double initialGrade = earned / totalWeight;
-            grade = dbHelper.transmuteGrade(initialGrade, customTable: transTable);
-          } else {
-             grade = 0.0;
-          }
-        } else {
-          double total = 0, max = 0;
-          for (final r in subjectScores) {
-            total += (r['score'] as num?)?.toDouble() ?? 0;
-            max   += (r['total_score'] as num?)?.toDouble() ?? 0;
-          }
-          if (max > 0) {
-             double initialGrade = (total / max) * 100;
-             grade = dbHelper.transmuteGrade(initialGrade, customTable: transTable);
-          }
-        }
-
+      if (result.hasScores) {
         sumOfAverages += grade;
         validSubjects++;
       }
@@ -365,9 +316,24 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     try {
       final prefs = await SharedPreferences.getInstance();
       final planKey = 'ai_intervention_plan_${widget.username}_$childEmail';
+      final statusKey = 'ai_intervention_status_${widget.username}_$childEmail';
       final chatKey = 'ai_chat_history_${widget.username}_$childEmail';
 
-      final savedPlan = prefs.getString(planKey) ?? '';
+      String savedPlan = prefs.getString(planKey) ?? '';
+      int? planId;
+      String planStatus = prefs.getString(statusKey) ?? 'Pending';
+
+      final remotePlan = await DatabaseHelper().getLatestInterventionPlan(
+        studentEmail: childEmail,
+        schoolYear: _selectedSchoolYear ?? '',
+        gradingPeriod: _selectedPeriod,
+      );
+      if (remotePlan != null && (remotePlan['plan_text']?.toString().isNotEmpty == true)) {
+        savedPlan = remotePlan['plan_text'].toString();
+        planId = (remotePlan['id'] as num?)?.toInt();
+        planStatus = remotePlan['status']?.toString() ?? 'Pending';
+      }
+
       final savedChatJson = prefs.getString(chatKey);
       List<Map<String, String>> loadedChat = [];
       if (savedChatJson != null && savedChatJson.isNotEmpty) {
@@ -380,6 +346,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
       if (mounted) {
         setState(() {
           _interventionPlanText = savedPlan;
+          _interventionPlanId = planId;
+          _interventionStatus = planStatus;
           _chatHistory = loadedChat;
         });
       }
@@ -388,13 +356,171 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     }
   }
 
-  Future<void> _saveInterventionPlan(String childEmail, String planText) async {
+  Future<void> _saveInterventionPlan(String childEmail, String planText, {String riskLevel = 'Low Risk'}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final planKey = 'ai_intervention_plan_${widget.username}_$childEmail';
+      final statusKey = 'ai_intervention_status_${widget.username}_$childEmail';
       await prefs.setString(planKey, planText);
+      await prefs.setString(statusKey, 'Pending');
+
+      final savedId = await DatabaseHelper().saveInterventionPlan(
+        studentId: _selectedChild?['student_id']?.toString() ?? '',
+        studentEmail: childEmail,
+        studentName: _selectedChild?['name']?.toString() ?? '',
+        parentEmail: widget.username,
+        schoolYear: _selectedSchoolYear ?? '',
+        gradingPeriod: _selectedPeriod,
+        riskLevel: riskLevel,
+        planText: planText,
+      );
+      if (mounted) {
+        setState(() {
+          _interventionPlanId = savedId;
+          _interventionStatus = 'Pending';
+        });
+      }
     } catch (e) {
       debugPrint('Error saving intervention plan: $e');
+    }
+  }
+
+  Future<void> _updateInterventionStatus(String status) async {
+    final childEmail = _selectedChild?['email']?.toString() ?? '';
+    setState(() => _isUpdatingInterventionStatus = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('ai_intervention_status_${widget.username}_$childEmail', status);
+      if (_interventionPlanId != null) {
+        await DatabaseHelper().updateInterventionPlanStatus(_interventionPlanId!, status);
+      }
+      if (mounted) {
+        setState(() {
+          _interventionStatus = status;
+          _isUpdatingInterventionStatus = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              status == 'Acknowledged'
+                  ? 'Intervention plan marked as Acknowledged!'
+                  : 'Conference request recorded. Please reach out to your child\'s adviser.',
+            ),
+            backgroundColor: status == 'Acknowledged' ? const Color(0xFF059669) : const Color(0xFF2B81B7),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _isUpdatingInterventionStatus = false);
+      }
+    }
+  }
+
+  Future<void> _downloadChildSf9ReportCard() async {
+    final child = _selectedChild;
+    if (child == null) return;
+    setState(() => _isExportingSf9 = true);
+    try {
+      final db = DatabaseHelper();
+      final childEmail = child['email']?.toString() ?? '';
+      final gradeLevel = child['grade_level']?.toString() ?? '';
+      final sectionName = child['section']?.toString() ?? '';
+
+      final results = await Future.wait([
+        db.getStudentAllScores(childEmail, _selectedSchoolYear),
+        db.getStudentAttendance(childEmail, _selectedSchoolYear),
+      ]);
+      final allScores = results[0];
+      final attendance = results[1];
+
+      int present = 0, late = 0, absent = 0;
+      for (final r in attendance) {
+        final st = (r['status'] ?? '').toString().toLowerCase();
+        if (st == 'present') present++;
+        else if (st == 'late') late++;
+        else if (st == 'absent') absent++;
+      }
+
+      final bySubject = <String, List<Map<String, dynamic>>>{};
+      final subjectNames = <String, String>{};
+      for (final s in allScores) {
+        final code = s['subject_code']?.toString() ?? '';
+        if (code.isEmpty) continue;
+        bySubject.putIfAbsent(code, () => []).add(s);
+        subjectNames.putIfAbsent(code, () => s['subject_name']?.toString() ?? code);
+      }
+
+      final sf9Subjects = <Map<String, dynamic>>[];
+      double sumFinals = 0;
+      int countFinals = 0;
+
+      for (final entry in bySubject.entries) {
+        final code = entry.key;
+        final subjScores = entry.value;
+        final transTable = await db.getTransmutationTable(code, sectionName);
+        final Map<String, double?> termGrades = {};
+
+        for (final term in GradeCalculatorService.gradingPeriods) {
+          final aliases = DatabaseHelper.getPeriodAliases(term).toSet();
+          final termScores = subjScores
+              .where((r) => aliases.contains(r['grading_period']?.toString()))
+              .toList();
+          if (termScores.isEmpty) {
+            termGrades[term] = null;
+            continue;
+          }
+          final setup = await db.getAssessmentSetup(
+            subjectCode: code,
+            sectionName: sectionName,
+            gradeLevel: gradeLevel,
+            gradingPeriod: term,
+          );
+          final res = GradeCalculatorService.computeSubjectGrade(
+            subjectScores: termScores,
+            setup: setup,
+            transTable: transTable,
+          );
+          termGrades[term] = res.hasScores ? res.finalGrade : null;
+        }
+
+        final validTerms = termGrades.values.whereType<double>().toList();
+        final finalRating = validTerms.isNotEmpty
+            ? validTerms.reduce((a, b) => a + b) / validTerms.length
+            : 0.0;
+        if (finalRating > 0) {
+          sumFinals += finalRating;
+          countFinals++;
+        }
+
+        sf9Subjects.add({
+          'subjectName': subjectNames[code] ?? code,
+          'term1': termGrades['1st Term'],
+          'term2': termGrades['2nd Term'],
+          'term3': termGrades['3rd Term'],
+          'finalRating': finalRating,
+        });
+      }
+
+      final overallAvg = countFinals > 0 ? sumFinals / countFinals : 0.0;
+      await ReportService.generateSF9ReportCardPDF(
+        studentName: child['name']?.toString() ?? childEmail,
+        studentId: child['student_id']?.toString() ?? '',
+        gradeLevel: gradeLevel,
+        section: sectionName,
+        schoolYear: _selectedSchoolYear ?? 'Active S.Y.',
+        subjects: sf9Subjects,
+        overallAverage: overallAvg,
+        attendanceSummary: {'present': present, 'late': late, 'absent': absent},
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error generating SF9 report card: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isExportingSf9 = false);
     }
   }
 
@@ -652,6 +778,43 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                   ),
                 ),
               Padding(
+                padding: const EdgeInsets.only(right: 4.0),
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    IconButton(
+                      tooltip: 'Notifications',
+                      icon: const Icon(Icons.notifications_rounded, color: Colors.white),
+                      onPressed: () {
+                        setState(() => _selectedMenu = 'Notifications');
+                      },
+                    ),
+                    if (_unreadNotificationCount > 0)
+                      Positioned(
+                        right: 6,
+                        top: 8,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFEF4444),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+                          child: Text(
+                            _unreadNotificationCount > 99 ? '99+' : '$_unreadNotificationCount',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Padding(
                 padding: const EdgeInsets.only(right: 12.0),
                 child: CircleAvatar(
                   backgroundColor: Colors.white,
@@ -775,6 +938,23 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                 fontWeight:
                     isSelected ? FontWeight.bold : FontWeight.normal,
                 fontSize: 14)),
+        trailing: (title == 'Notifications' && _unreadNotificationCount > 0)
+            ? Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEF4444),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  _unreadNotificationCount > 99 ? '99+' : '$_unreadNotificationCount',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              )
+            : null,
         onTap: () => _onMenuTap(title, fromDrawer: true),
         shape:
             RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -979,17 +1159,63 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Greeting
-            Text(
-              'Hello, Parent!',
-              style: const TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFF224A60)),
+            // Greeting + Term Selector
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Hello, Parent!',
+                        style: TextStyle(
+                            fontSize: 24,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF224A60)),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${_selectedSchoolYear ?? 'Active S.Y.'} | $_selectedPeriod',
+                        style: const TextStyle(fontSize: 13, color: Colors.grey),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFCBD5E1)),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: _selectedPeriod,
+                      isDense: true,
+                      icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Color(0xFF2B81B7), size: 18),
+                      style: const TextStyle(
+                        color: Color(0xFF224A60),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      onChanged: (val) {
+                        if (val != null && val != _selectedPeriod) {
+                          setState(() => _selectedPeriod = val);
+                          if (_children.isNotEmpty) {
+                            _fetchDashboardDataForChild(_children[_selectedChildIndex]);
+                          }
+                        }
+                      },
+                      items: GradeCalculatorService.gradingPeriods
+                          .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                          .toList(),
+                    ),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 4),
-            const Text('SY 2026-2027 | 1st Term',
-                style: TextStyle(fontSize: 13, color: Colors.grey)),
             const SizedBox(height: 20),
 
             // Child Selector (only when multiple children)
@@ -1441,7 +1667,10 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     for (final dbNotif in _dbNotifications) {
       // Show if it's for this specific child or if it doesn't specify a student_id
       if (dbNotif['student_id'] == null || dbNotif['student_id'].toString() == childId || childId.isEmpty) {
+        final isUnread = (dbNotif['status']?.toString().toLowerCase() ?? 'sent') != 'read';
         notifications.insert(0, {
+          'id': (dbNotif['id'] as num?)?.toInt(),
+          'isUnread': isUnread,
           'icon': Icons.mail_rounded,
           'color': Colors.indigo,
           'title': dbNotif['title'] ?? 'Teacher Notification',
@@ -1479,13 +1708,24 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text('Notifications', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Color(0xFF224A60))),
-                      Text('${notifications.length} alert(s) for ${_selectedChild?['name'] ?? 'your child'}',
+                      Text('${notifications.length} alert(s)${_unreadNotificationCount > 0 ? ' • $_unreadNotificationCount unread' : ''}',
                           style: const TextStyle(fontSize: 12, color: Colors.grey),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis),
                     ],
                   ),
                 ),
+                if (_unreadNotificationCount > 0)
+                  TextButton.icon(
+                    onPressed: () async {
+                      try {
+                        await DatabaseHelper().markAllNotificationsAsRead(widget.username);
+                        await _fetchDatabaseNotifications();
+                      } catch (_) {}
+                    },
+                    icon: const Icon(Icons.done_all_rounded, size: 16),
+                    label: const Text('Mark All Read', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  ),
               ],
             ),
             const SizedBox(height: 20),
@@ -1494,41 +1734,76 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
             else ...[
               ...takeVisibleItems(notifications, _notifVisibleCount).map((n) {
                 final Color color = n['color'] as Color;
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 12),
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: color.withOpacity(0.25)),
-                    boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.07), blurRadius: 6, offset: const Offset(0, 3))],
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(color: color.withOpacity(0.1), shape: BoxShape.circle),
-                        child: Icon(n['icon'] as IconData, color: color, size: 22),
+                final bool isUnread = n['isUnread'] == true;
+                final int? notifId = n['id'] as int?;
+                return InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: (isUnread && notifId != null)
+                      ? () async {
+                          try {
+                            await DatabaseHelper().markNotificationAsRead(notifId);
+                            await _fetchDatabaseNotifications();
+                          } catch (_) {}
+                        }
+                      : null,
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: isUnread ? const Color(0xFFF0F9FF) : Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: isUnread ? const Color(0xFF38BDF8) : color.withOpacity(0.25),
+                        width: isUnread ? 1.4 : 1,
                       ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Expanded(child: Text(n['title'], style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: color))),
-                                Text(n['time'], style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                              ],
-                            ),
-                            const SizedBox(height: 6),
-                            Text(n['body'], style: const TextStyle(fontSize: 13, color: Colors.black87, height: 1.4)),
-                          ],
+                      boxShadow: [BoxShadow(color: Colors.grey.withOpacity(0.07), blurRadius: 6, offset: const Offset(0, 3))],
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(color: color.withOpacity(0.1), shape: BoxShape.circle),
+                          child: Icon(n['icon'] as IconData, color: color, size: 22),
                         ),
-                      ),
-                    ],
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Expanded(
+                                    child: Row(
+                                      children: [
+                                        if (isUnread) ...[
+                                          Container(
+                                            width: 8,
+                                            height: 8,
+                                            decoration: const BoxDecoration(color: Color(0xFF0284C7), shape: BoxShape.circle),
+                                          ),
+                                          const SizedBox(width: 6),
+                                        ],
+                                        Expanded(
+                                          child: Text(
+                                            n['title'],
+                                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: color),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Text(n['time'], style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(n['body'], style: const TextStyle(fontSize: 13, color: Colors.black87, height: 1.4)),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 );
               }),
@@ -1573,11 +1848,42 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text('Grades', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Color(0xFF224A60))),
-                      Text('${_selectedChild?['name'] ?? ''} • 1st Term',
+                      Text('${_selectedChild?['name'] ?? ''} • $_selectedPeriod',
                           style: const TextStyle(fontSize: 12, color: Colors.grey),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis),
                     ],
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: const Color(0xFFCBD5E1)),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      value: _selectedPeriod,
+                      isDense: true,
+                      icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Color(0xFF2B81B7), size: 18),
+                      style: const TextStyle(
+                        color: Color(0xFF224A60),
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      onChanged: (val) {
+                        if (val != null && val != _selectedPeriod) {
+                          setState(() => _selectedPeriod = val);
+                          if (_children.isNotEmpty) {
+                            _fetchDashboardDataForChild(_children[_selectedChildIndex]);
+                          }
+                        }
+                      },
+                      items: GradeCalculatorService.gradingPeriods
+                          .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                          .toList(),
+                    ),
                   ),
                 ),
               ],
@@ -1613,14 +1919,38 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
               ),
             ),
             const SizedBox(height: 20),
-            // Legend
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            // Legend + Download SF9 Report Card Button
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                _legendBadge('Excellent', const Color(0xFF1976D2)),
-                _legendBadge('Passed', const Color(0xFF388E3C)),
-                _legendBadge('At-Risk', const Color(0xFFD32F2F)),
+                Expanded(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      _legendBadge('Excellent', const Color(0xFF1976D2)),
+                      _legendBadge('Passed', const Color(0xFF388E3C)),
+                      _legendBadge('At-Risk', const Color(0xFFD32F2F)),
+                    ],
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _isExportingSf9 ? null : _downloadChildSf9ReportCard,
+                  icon: _isExportingSf9
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                  label: const Text('SF9 PDF', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF2B81B7),
+                    side: const BorderSide(color: Color(0xFF93C5FD)),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+                  ),
+                ),
               ],
             ),
             const SizedBox(height: 16),
@@ -1842,6 +2172,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
     return _ParentAttendanceWidget(
       studentEmail: _selectedChildEmail,
       studentName: _selectedChild?['name'] ?? '',
+      schoolYear: _selectedSchoolYear,
+      gradingPeriod: _selectedPeriod,
       childSelector: _buildChildSelector(),
     );
   }
@@ -2630,6 +2962,73 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
                       ),
                     ),
                   ),
+                  const SizedBox(height: 16),
+                  const Divider(height: 1, color: Color(0xFFE2E8F0)),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: _interventionStatus == 'Acknowledged'
+                              ? const Color(0xFFDCFCE7)
+                              : _interventionStatus == 'Conference Requested'
+                                  ? const Color(0xFFFEF3C7)
+                                  : const Color(0xFFF1F5F9),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          'Status: ${_interventionStatus == 'Pending' ? 'Pending Review' : _interventionStatus}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: _interventionStatus == 'Acknowledged'
+                                ? const Color(0xFF166534)
+                                : _interventionStatus == 'Conference Requested'
+                                    ? const Color(0xFF92400E)
+                                    : const Color(0xFF475569),
+                          ),
+                        ),
+                      ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_interventionStatus != 'Acknowledged')
+                            ElevatedButton.icon(
+                              onPressed: _isUpdatingInterventionStatus
+                                  ? null
+                                  : () => _updateInterventionStatus('Acknowledged'),
+                              icon: const Icon(Icons.check_circle_outline_rounded, size: 16),
+                              label: const Text('Acknowledge', style: TextStyle(fontSize: 12)),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF059669),
+                                foregroundColor: Colors.white,
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                            ),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: _isUpdatingInterventionStatus
+                                ? null
+                                : () => _updateInterventionStatus('Conference Requested'),
+                            icon: const Icon(Icons.event_note_rounded, size: 16),
+                            label: const Text('Request Conference', style: TextStyle(fontSize: 12)),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: const Color(0xFF2B81B7),
+                              side: const BorderSide(color: Color(0xFF93C5FD)),
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -2892,7 +3291,7 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         'gradeLevel': _selectedChild?['grade_level'] ?? '',
         'section': _selectedChild?['section'] ?? '',
         'schoolYear': _selectedSchoolYear ?? '',
-        'gradingPeriod': '1st Term',
+        'gradingPeriod': _selectedPeriod,
         'overallAverage': _overallAverage,
         'attendancePercentage': _attendancePercentage,
         'riskLevel': riskLevel,
@@ -2917,7 +3316,11 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
         setState(() {
           _interventionPlanText = res.data['plan'];
         });
-        await _saveInterventionPlan(_selectedChild?['email'] ?? '', _interventionPlanText);
+        await _saveInterventionPlan(
+          _selectedChild?['email'] ?? '',
+          _interventionPlanText,
+          riskLevel: riskLevel,
+        );
       } else {
         final errMsg = (res.data is Map ? res.data['error'] : res.data)?.toString() ?? 'Status ${res.status}';
         throw Exception(errMsg);
@@ -2989,11 +3392,15 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> {
 class _ParentAttendanceWidget extends StatefulWidget {
   final String studentEmail;
   final String studentName;
+  final String? schoolYear;
+  final String gradingPeriod;
   final Widget childSelector;
 
   const _ParentAttendanceWidget({
     required this.studentEmail,
     required this.studentName,
+    this.schoolYear,
+    required this.gradingPeriod,
     required this.childSelector,
   });
 
@@ -3019,7 +3426,8 @@ class _ParentAttendanceWidgetState extends State<_ParentAttendanceWidget> {
   @override
   void didUpdateWidget(_ParentAttendanceWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.studentEmail != widget.studentEmail) {
+    if (oldWidget.studentEmail != widget.studentEmail ||
+        oldWidget.schoolYear != widget.schoolYear) {
       _load();
     }
   }
@@ -3029,7 +3437,7 @@ class _ParentAttendanceWidgetState extends State<_ParentAttendanceWidget> {
       setState(() => _isLoading = true);
     }
     final db = DatabaseHelper();
-    final records = await db.getStudentAttendance(widget.studentEmail);
+    final records = await db.getStudentAttendance(widget.studentEmail, widget.schoolYear);
     int present = 0, absent = 0, late = 0;
     for (final r in records) {
       final status = r['status'] ?? '';
@@ -3099,7 +3507,7 @@ class _ParentAttendanceWidgetState extends State<_ParentAttendanceWidget> {
                             fontWeight: FontWeight.bold,
                             color: Color(0xFF224A60))),
                     Text(
-                      '${widget.studentName} • 1st Term',
+                      '${widget.studentName} • ${widget.schoolYear ?? widget.gradingPeriod}',
                       style: const TextStyle(fontSize: 12, color: Colors.grey),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,

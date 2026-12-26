@@ -92,13 +92,23 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
             onPressed: () async {
               Navigator.pop(ctx);
-              await DatabaseHelper().updatePassword(email, defaultPass);
-              if (mounted) {
-                AestheticDialogs.showSuccessDialog(
-                  context,
-                  title: 'Password Reset',
-                  message: 'Password for $email has been reset successfully to "$defaultPass".',
-                );
+              try {
+                await DatabaseHelper().updatePassword(email, defaultPass);
+                if (mounted) {
+                  AestheticDialogs.showSuccessDialog(
+                    context,
+                    title: 'Password Reset',
+                    message: 'Password for $email has been reset successfully to "$defaultPass".',
+                  );
+                }
+              } catch (e) {
+                if (mounted) {
+                  AestheticDialogs.showErrorDialog(
+                    context,
+                    'Reset Failed',
+                    AestheticDialogs.getCleanErrorMessage(e),
+                  );
+                }
               }
             },
             child: const Text('Reset', style: TextStyle(color: Colors.white)),

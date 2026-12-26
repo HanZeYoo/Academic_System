@@ -342,14 +342,25 @@ class _UserManagementScreenState extends State<UserManagementScreen>
             ),
             onPressed: () async {
               Navigator.pop(ctx);
-              await DatabaseHelper().updatePassword(user['username'], defaultPass);
-              if (mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text('Password reset to "$defaultPass" for ${user['username']}'),
-                    backgroundColor: Colors.orange,
-                  ),
-                );
+              try {
+                await DatabaseHelper().updatePassword(user['username'], defaultPass);
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('Password reset to "$defaultPass" for ${user['username']}'),
+                      backgroundColor: Colors.orange,
+                    ),
+                  );
+                }
+              } catch (e) {
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('Failed to reset password: ${AestheticDialogs.getCleanErrorMessage(e)}'),
+                      backgroundColor: Colors.red,
+                    ),
+                  );
+                }
               }
             },
             child: const Text('Reset'),

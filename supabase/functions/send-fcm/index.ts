@@ -1,10 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { JWT } from 'npm:google-auth-library@9'
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-}
+import { corsHeaders, requireAuth, jsonResponse, handleError } from '../_shared/auth.ts'
 
 serve(async (req) => {
   // Handle CORS preflight requests
@@ -13,10 +9,18 @@ serve(async (req) => {
   }
 
   try {
+    await requireAuth(req, ['teacher', 'admin', 'superadmin', 'principal', 'registrar'])
+
     const { title, body, token, data } = await req.json()
 
-    if (!token) {
+    if (!token || typeof token !== 'string' || !token.trim()) {
       throw new Error('No FCM token provided')
+    }
+    if (!title || typeof title !== 'string' || !title.trim()) {
+      throw new Error('Notification title is required')
+    }
+    if (!body || typeof body !== 'string' || !body.trim()) {
+      throw new Error('Notification body is required')
     }
 
     // Get the service account from Supabase secrets
@@ -73,15 +77,8 @@ serve(async (req) => {
       throw new Error(`FCM API Error: ${JSON.stringify(responseData)}`)
     }
 
-    return new Response(JSON.stringify({ success: true, data: responseData }), {
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      status: 200,
-    })
+    return jsonResponse({ success: true, data: responseData }, 200)
   } catch (error) {
-    console.error('Function error:', error)
-    return new Response(JSON.stringify({ error: error.message }), {
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      status: 400,
-    })
+    return handleError(error, 400)
   }
 })

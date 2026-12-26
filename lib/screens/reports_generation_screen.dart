@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../database_helper.dart';
+import '../services/early_warning_service.dart';
+import '../services/grade_calculator_service.dart';
 import '../services/report_service.dart';
 import '../widgets/skeleton_loader.dart';
 
@@ -18,7 +20,7 @@ class _ReportsGenerationScreenState extends State<ReportsGenerationScreen> {
   List<Map<String, dynamic>> _classes = [];
   Map<String, dynamic>? _selectedClassData;
   String _selectedPeriod = '1st Term';
-  static const _periods = ['1st Term', '2nd Term', '3rd Term'];
+  static const _periods = GradeCalculatorService.gradingPeriods;
   String _selectedReportCategory = 'Student Performance';
   bool _isGenerating = false;
   List<Map<String, dynamic>> _recentReports = [];
@@ -221,133 +223,6 @@ class _ReportsGenerationScreenState extends State<ReportsGenerationScreen> {
           ),
         ),
       ],
-    );
-  }
-
-  Widget _buildStatCards() {
-    return Row(
-      children: [
-        Expanded(
-          child: _buildStatCard(
-            Icons.insert_chart,
-            const Color(0xFF4A89DC),
-            'Total Reports',
-            '48',
-            '5.2%',
-            Colors.green,
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: _buildStatCard(
-            Icons.calendar_today,
-            const Color(0xFF4DC271),
-            'Generated This Month',
-            '16',
-            '3.8%',
-            Colors.green,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStatCard(
-    IconData icon,
-    Color iconColor,
-    String title,
-    String value,
-    String percentage,
-    Color percentageColor,
-  ) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade300),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              CircleAvatar(
-                backgroundColor: iconColor.withOpacity(0.2),
-                child: Icon(icon, color: iconColor),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: Colors.black87,
-                        fontWeight: FontWeight.w600,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    Text(
-                      value,
-                      style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Icon(Icons.arrow_upward, color: percentageColor, size: 14),
-              Text(
-                ' $percentage',
-                style: TextStyle(
-                  color: percentageColor,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12,
-                ),
-              ),
-              const Expanded(
-                child: Text(
-                  ' from last month',
-                  style: TextStyle(color: Colors.grey, fontSize: 12),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildGenerateButton() {
-    return SizedBox(
-      width: double.infinity,
-      child: ElevatedButton.icon(
-        onPressed: () {},
-        icon: const Icon(Icons.add, color: Colors.white),
-        label: const Text(
-          'Generate Report',
-          style: TextStyle(color: Colors.white, fontSize: 16),
-        ),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFF1E66B4),
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
-      ),
     );
   }
 
@@ -695,65 +570,145 @@ class _ReportsGenerationScreenState extends State<ReportsGenerationScreen> {
       String reportTitle = '$category - $className';
 
       if (category == 'Student Performance') {
-        headers = ['Student ID', 'Name', 'Total Score', 'Percentage'];
-        final scores = await db.getScoresForClass(
-          subjectCode: subjectCode,
-          sectionName: section,
-          gradeLevel: gradeLevel,
-          gradingPeriod: period,
-        );
-        
-        // Aggregate scores by student
-        Map<String, Map<String, dynamic>> studentScores = {};
-        for (var row in scores) {
-          final sId = row['student_id'].toString();
-          if (!studentScores.containsKey(sId)) {
-            studentScores[sId] = {
-              'name': row['student_name'] ?? 'Unknown',
-              'score': 0.0,
-              'total': 0.0,
-            };
-          }
-          studentScores[sId]!['score'] += (row['score'] as num?)?.toDouble() ?? 0.0;
-          studentScores[sId]!['total'] += (row['total_score'] as num?)?.toDouble() ?? 0.0;
+        headers = ['Student ID', 'Name', 'Initial Grade', 'Transmuted Grade', 'Status'];
+        final results = await Future.wait([
+          db.getScoresForClass(
+            subjectCode: subjectCode,
+            sectionName: section,
+            gradeLevel: gradeLevel,
+            gradingPeriod: period,
+          ),
+          db.getAssessmentSetup(
+            subjectCode: subjectCode,
+            sectionName: section,
+            gradeLevel: gradeLevel,
+            gradingPeriod: period,
+          ),
+          db.getTransmutationTable(subjectCode, section),
+          db.getStudentsBySection(gradeLevel, section),
+        ]);
+
+        final scores = results[0] as List<Map<String, dynamic>>;
+        final setup = results[1] as Map<String, dynamic>?;
+        final transTable = results[2] as dynamic;
+        final roster = results[3] as List<Map<String, dynamic>>;
+
+        final Map<String, List<Map<String, dynamic>>> scoresBySid = {};
+        final Map<String, String> nameBySid = {
+          for (final s in roster)
+            (s['student_id']?.toString() ?? ''): (s['name']?.toString() ?? 'Unknown'),
+        };
+        for (final row in scores) {
+          final sid = row['student_id']?.toString() ?? '';
+          if (sid.isEmpty) continue;
+          scoresBySid.putIfAbsent(sid, () => []).add(row);
+          nameBySid.putIfAbsent(sid, () => row['student_name']?.toString() ?? 'Unknown');
         }
 
-        for (var sId in studentScores.keys) {
-          final s = studentScores[sId]!;
-          double pct = s['total'] > 0 ? (s['score'] / s['total']) * 100 : 0;
-          data.add([sId, s['name'], '${s['score']}/${s['total']}', '${pct.toStringAsFixed(1)}%']);
+        final studentIds = (roster.isNotEmpty
+                ? roster.map((s) => s['student_id']?.toString() ?? '')
+                : scoresBySid.keys)
+            .where((id) => id.isNotEmpty)
+            .toSet()
+            .toList();
+
+        for (final sId in studentIds) {
+          final sName = nameBySid[sId] ?? 'Unknown';
+          final studentScores = scoresBySid[sId] ?? const [];
+          final res = GradeCalculatorService.computeSubjectGrade(
+            subjectScores: studentScores,
+            setup: setup,
+            transTable: transTable,
+          );
+          if (!res.hasScores) {
+            data.add([sId, sName, 'N/A', 'N/A', 'No Grades']);
+          } else {
+            final status = res.finalGrade >= 75.0 ? 'Passed' : 'At-Risk';
+            data.add([
+              sId,
+              sName,
+              '${res.initialGrade.toStringAsFixed(1)}%',
+              res.finalGrade.toStringAsFixed(0),
+              status,
+            ]);
+          }
         }
       } else if (category == 'Performance Analytics' || category == 'Failure Analytics') {
-        headers = ['Student ID', 'Name', 'Status'];
-        final scores = await db.getScoresForClass(
-          subjectCode: subjectCode,
-          sectionName: section,
-          gradeLevel: gradeLevel,
-          gradingPeriod: period,
-        );
-        
-        Map<String, Map<String, dynamic>> studentScores = {};
-        for (var row in scores) {
-          final sId = row['student_id'].toString();
-          if (!studentScores.containsKey(sId)) {
-            studentScores[sId] = {'name': row['student_name'] ?? 'Unknown', 'score': 0.0, 'total': 0.0};
+        headers = ['Student ID', 'Name', 'Transmuted Grade', 'Missed Tasks', 'Sub-75 Scores', 'Early Warning Status'];
+        final results = await Future.wait([
+          db.getScoresForClass(
+            subjectCode: subjectCode,
+            sectionName: section,
+            gradeLevel: gradeLevel,
+            gradingPeriod: period,
+          ),
+          db.getAssessmentSetup(
+            subjectCode: subjectCode,
+            sectionName: section,
+            gradeLevel: gradeLevel,
+            gradingPeriod: period,
+          ),
+          db.getTransmutationTable(subjectCode, section),
+          db.getStudentsBySection(gradeLevel, section),
+        ]);
+
+        final scores = results[0] as List<Map<String, dynamic>>;
+        final setup = results[1] as Map<String, dynamic>?;
+        final transTable = results[2] as dynamic;
+        final roster = results[3] as List<Map<String, dynamic>>;
+
+        final Map<String, List<Map<String, dynamic>>> scoresBySid = {};
+        final List<Map<String, dynamic>> studentList = List.from(roster);
+        final Set<String> knownIds = studentList.map((s) => s['student_id']?.toString() ?? '').toSet();
+        for (final row in scores) {
+          final sid = row['student_id']?.toString() ?? '';
+          if (sid.isEmpty) continue;
+          scoresBySid.putIfAbsent(sid, () => []).add(row);
+          if (knownIds.add(sid)) {
+            studentList.add({'student_id': sid, 'name': row['student_name']?.toString() ?? 'Unknown'});
           }
-          studentScores[sId]!['score'] += (row['score'] as num?)?.toDouble() ?? 0.0;
-          studentScores[sId]!['total'] += (row['total_score'] as num?)?.toDouble() ?? 0.0;
         }
 
-        for (var sId in studentScores.keys) {
-          final s = studentScores[sId]!;
-          double pct = s['total'] > 0 ? (s['score'] / s['total']) * 100 : 0;
-          if (pct < 75.0) {
-            data.add([sId, s['name'], 'Failed (${pct.toStringAsFixed(1)}%)']);
-          } else {
-            data.add([sId, s['name'], 'Passed']);
-          }
+        final ewMap = EarlyWarningService.evaluateClassScores(
+          students: studentList,
+          allScores: scores,
+          subjectCode: subjectCode,
+          gradingPeriod: period,
+        );
+
+        for (final s in studentList) {
+          final sId = s['student_id']?.toString() ?? '';
+          final sName = s['name']?.toString() ?? 'Unknown';
+          final studentScores = scoresBySid[sId] ?? const [];
+          final res = GradeCalculatorService.computeSubjectGrade(
+            subjectScores: studentScores,
+            setup: setup,
+            transTable: transTable,
+          );
+          final ew = ewMap[sId];
+          final gradeText = res.hasScores ? res.finalGrade.toStringAsFixed(0) : 'N/A';
+          final statusText = (ew != null && ew.isAtRisk)
+              ? ew.shortBadgeText
+              : (res.hasScores && res.finalGrade < 75.0)
+                  ? 'At-Risk'
+                  : (res.hasScores ? 'Passed' : 'No Grades');
+
+          data.add([
+            sId,
+            sName,
+            gradeText,
+            ew?.missedCount ?? 0,
+            ew?.subPassingCount ?? 0,
+            statusText,
+          ]);
         }
       } else if (category == 'Attendance Report') {
         headers = ['Date', 'Student ID', 'Student Name', 'Status'];
-        final allAttendance = await db.getAttendanceForClass(className);
+        final fullClassName = '$subjectCode - $gradeLevel - $section';
+        var allAttendance = await db.getAttendanceForClass(fullClassName);
+        if (allAttendance.isEmpty) {
+          allAttendance = await db.getAttendanceForClass(className);
+        }
         for (var record in allAttendance) {
           data.add([
             record['date'] ?? '',

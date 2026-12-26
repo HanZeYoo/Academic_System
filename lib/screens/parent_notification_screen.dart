@@ -112,18 +112,21 @@ class _ParentNotificationScreenState
     final List<Map<String, dynamic>> studentsWithAve = [];
     for (final s in loadedStudents) {
       final sid = s['student_id'].toString();
-      final genAveStr = (summaries[sid]?['average'] ?? 'N/A').toString();
+      final summary = summaries[sid];
+      final genAveStr = (summary?['average'] ?? 'N/A').toString();
       final studentData = Map<String, dynamic>.from(s);
       studentData['general_average'] = genAveStr;
+      studentData['is_at_risk'] = summary?['is_at_risk'] == true;
+      studentData['ew_triggered'] = summary?['ew_triggered'] == true;
+      studentData['risk_badge'] = (summary?['risk_badge'] ?? 'On-Track').toString();
+      studentData['risk_details'] = List<String>.from(summary?['risk_details'] ?? const []);
+      studentData['missed_count'] = (summary?['missed_count'] as num?)?.toInt() ?? 0;
+      studentData['sub_passing_count'] = (summary?['sub_passing_count'] as num?)?.toInt() ?? 0;
       studentsWithAve.add(studentData);
     }
 
     _students = studentsWithAve;
-    _atRiskStudents = _students.where((s) {
-      if (s['general_average'] == 'N/A') return false;
-      final ave = double.tryParse(s['general_average'].toString()) ?? 100.0;
-      return ave < 80.0;
-    }).toList();
+    _atRiskStudents = _students.where((s) => s['is_at_risk'] == true).toList();
 
     final notifications = await historyFuture;
     final loadedHistory = _mapNotificationsToHistory(notifications);
@@ -182,7 +185,12 @@ class _ParentNotificationScreenState
     String message = "";
     switch (_selectedReason) {
       case 'Failing Grades':
-        message = "Dear Parent, this is to inform you that $studentName is currently at risk of failing with a current overall average of $ave%. We suggest a meeting to discuss improvement plans.";
+        final riskDetails = List<String>.from(student['risk_details'] ?? const []);
+        final extraDetails = riskDetails.isNotEmpty
+            ? '\n\nEarly Warning Triggers:\n• ${riskDetails.take(3).join('\n• ')}'
+            : '';
+        message =
+            "Dear Parent, this is to inform you that $studentName is currently flagged as At-Risk (Overall Average: $ave%).$extraDetails\n\nWe suggest a meeting to discuss improvement plans.";
         break;
       case 'Frequent Absences':
         message = "Dear Parent, we noticed that $studentName has many absences recently. This is currently affecting their academic performance (Average: $ave%).";
@@ -420,8 +428,12 @@ class _ParentNotificationScreenState
             itemCount: pageItems.length,
             itemBuilder: (context, index) {
               final student = pageItems[index];
-              double ave = double.tryParse(student['general_average'].toString()) ?? 100;
-              bool isHighRisk = ave < 75;
+              final double ave = double.tryParse(student['general_average'].toString()) ?? 100;
+              final bool ewTriggered = student['ew_triggered'] == true;
+              final bool isHighRisk = ave < 75 || ewTriggered;
+              final String riskBadge = (student['risk_badge'] ?? 'At-Risk').toString();
+              final int missedCount = (student['missed_count'] as num?)?.toInt() ?? 0;
+              final int subPassingCount = (student['sub_passing_count'] as num?)?.toInt() ?? 0;
 
               return Container(
                 margin: const EdgeInsets.only(bottom: 12),
@@ -453,7 +465,42 @@ class _ParentNotificationScreenState
                         children: [
                           Text(student['name']?.toString() ?? 'Unknown', style: const TextStyle(fontWeight: FontWeight.bold)),
                           const SizedBox(height: 4),
-                          Text('General Average: ${student['general_average']}%', style: TextStyle(color: isHighRisk ? Colors.red : Colors.orange, fontSize: 13, fontWeight: FontWeight.bold)),
+                          Text(
+                            'General Average: ${student['general_average']}${student['general_average'] == 'N/A' ? '' : '%'}',
+                            style: TextStyle(color: isHighRisk ? Colors.red : Colors.orange, fontSize: 13, fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 5),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: isHighRisk ? const Color(0xFFFEE2E2) : const Color(0xFFFEF3C7),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  riskBadge,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: isHighRisk ? const Color(0xFFB91C1C) : const Color(0xFFB45309),
+                                  ),
+                                ),
+                              ),
+                              if (missedCount > 0)
+                                Text(
+                                  'Missed: $missedCount',
+                                  style: const TextStyle(fontSize: 11, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
+                                ),
+                              if (subPassingCount > 0)
+                                Text(
+                                  'Sub-75: $subPassingCount',
+                                  style: const TextStyle(fontSize: 11, color: Color(0xFF64748B), fontWeight: FontWeight.w500),
+                                ),
+                            ],
+                          ),
                         ],
                       ),
                     ),

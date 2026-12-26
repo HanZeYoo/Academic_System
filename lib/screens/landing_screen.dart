@@ -3,12 +3,14 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../database_helper.dart';
+import '../utils/avatar_utils.dart';
 import '../main.dart';
 import 'login_screen.dart';
 import 'admin_dashboard.dart';
 import 'teacher_dashboard_screen.dart';
 import 'student_dashboard_screen.dart';
 import 'parent_dashboard_screen.dart';
+import 'force_change_password_screen.dart';
 
 class LandingScreen extends StatefulWidget {
   const LandingScreen({super.key});
@@ -32,7 +34,9 @@ class _LandingScreenState extends State<LandingScreen> {
       final bool rememberMe = prefs.getBool('remember_me') ?? false;
 
       if (!rememberMe) {
-        // If remember me is false, sign out to clear the session and show Start button
+        // If remember me is false, clear caches and sign out to show Start button
+        DatabaseHelper().clearCache();
+        AvatarUtils.clearCache();
         await Supabase.instance.client.auth.signOut();
         return;
       }
@@ -52,6 +56,20 @@ class _LandingScreenState extends State<LandingScreen> {
 
           String? deepLinkRoute = pendingDeepLinkRoute;
           pendingDeepLinkRoute = null;
+
+          if (session.user.userMetadata?['must_change_password'] == true) {
+            Navigator.pushReplacement(
+              context,
+              MaterialPageRoute(
+                builder: (_) => ForceChangePasswordScreen(
+                  username: user['username'],
+                  role: user['role'] ?? 'student',
+                  deepLinkRoute: deepLinkRoute,
+                ),
+              ),
+            );
+            return;
+          }
 
           if (user['role'] == 'teacher') {
             Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => TeacherDashboardScreen(username: user['username'])));

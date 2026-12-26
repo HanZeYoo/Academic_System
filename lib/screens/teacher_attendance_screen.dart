@@ -6,6 +6,7 @@ import 'package:nfc_manager/nfc_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:async';
 import '../database_helper.dart';
+import '../services/offline_sync_service.dart';
 import '../utils/dialog_utils.dart';
 import '../utils/avatar_utils.dart';
 import '../widgets/skeleton_loader.dart';
@@ -30,6 +31,8 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
   Set<DateTime> _markedDates = {};
   List<Map<String, dynamic>> _assignedClassesFull = [];
   Timer? _endClassTimer;
+  int _pendingOfflineCount = 0;
+  bool _isSyncingOffline = false;
 
   @override
   void dispose() {
@@ -41,6 +44,48 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
   void initState() {
     super.initState();
     _loadInitialData();
+    _checkAndSyncOfflineQueue();
+  }
+
+  Future<void> _checkAndSyncOfflineQueue({bool showFeedback = false}) async {
+    final pendingBefore = await OfflineSyncService.getPendingCount();
+    if (mounted) {
+      setState(() {
+        _pendingOfflineCount = pendingBefore;
+        if (showFeedback) _isSyncingOffline = true;
+      });
+    }
+    if (pendingBefore == 0) {
+      if (mounted && showFeedback) {
+        setState(() => _isSyncingOffline = false);
+      }
+      return;
+    }
+
+    final synced = await OfflineSyncService.syncPendingAttendance(
+      (records, {required className, required date}) =>
+          DatabaseHelper().batchSaveAttendance(records, className: className, date: date),
+    );
+    final pendingAfter = await OfflineSyncService.getPendingCount();
+
+    if (mounted) {
+      setState(() {
+        _pendingOfflineCount = pendingAfter;
+        _isSyncingOffline = false;
+      });
+      if (showFeedback || synced > 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              synced > 0
+                  ? 'Synced $synced offline attendance batch(es) to the server.'
+                  : 'Still offline — $pendingAfter batch(es) remain queued.',
+            ),
+            backgroundColor: synced > 0 ? const Color(0xFF059669) : const Color(0xFFD97706),
+          ),
+        );
+      }
+    }
   }
 
   Future<void> _loadInitialData() async {
@@ -375,11 +420,47 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
             })
         .toList();
 
-    await dbHelper.batchSaveAttendance(
-      attendanceRecords,
-      className: _selectedClass!,
-      date: dateStr,
-    );
+    bool savedOffline = false;
+    try {
+      await dbHelper.batchSaveAttendance(
+        attendanceRecords,
+        className: _selectedClass!,
+        date: dateStr,
+      );
+    } catch (e) {
+      if (AestheticDialogs.isNetworkError(e)) {
+        await OfflineSyncService.enqueueAttendanceBatch(
+          className: _selectedClass!,
+          date: dateStr,
+          records: attendanceRecords,
+        );
+        savedOffline = true;
+        final pending = await OfflineSyncService.getPendingCount();
+        if (mounted) {
+          setState(() => _pendingOfflineCount = pending);
+        }
+      } else {
+        if (mounted) {
+          Navigator.pop(context);
+          _showErrorDialog('Save Failed', AestheticDialogs.getCleanErrorMessage(e));
+        }
+        return;
+      }
+    }
+
+    if (savedOffline) {
+      if (!mounted) return;
+      Navigator.pop(context);
+      setState(() {
+        _markedDates.add(DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day));
+      });
+      AestheticDialogs.showSuccessDialog(
+        context,
+        title: 'Saved Offline',
+        message: 'No internet connection detected. Attendance has been queued locally and will sync automatically once you are back online.',
+      );
+      return;
+    }
 
     // 2. Batch-fetch contact emails and FCM tokens for Absent / Late students
     final flaggedStudents = _students
@@ -618,6 +699,50 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         _buildHeader(),
+                        if (_pendingOfflineCount > 0) ...[
+                          const SizedBox(height: 12),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFFFBEB),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: const Color(0xFFFDE68A)),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.cloud_off_rounded, color: Color(0xFFD97706), size: 20),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    '$_pendingOfflineCount offline attendance batch${_pendingOfflineCount == 1 ? '' : 'es'} pending sync',
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF92400E),
+                                    ),
+                                  ),
+                                ),
+                                TextButton.icon(
+                                  onPressed: _isSyncingOffline
+                                      ? null
+                                      : () => _checkAndSyncOfflineQueue(showFeedback: true),
+                                  icon: _isSyncingOffline
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(strokeWidth: 2),
+                                        )
+                                      : const Icon(Icons.sync_rounded, size: 16, color: Color(0xFFB45309)),
+                                  label: const Text(
+                                    'Sync Now',
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFFB45309)),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 16),
                         _buildFilters(),
                         const SizedBox(height: 16),

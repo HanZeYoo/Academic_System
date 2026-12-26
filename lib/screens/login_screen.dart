@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../database_helper.dart';
+import '../utils/avatar_utils.dart';
 import '../utils/dialog_utils.dart';
 import 'landing_screen.dart';
 import 'admin_dashboard.dart';
@@ -12,6 +13,7 @@ import 'teacher_dashboard_screen.dart';
 import 'student_dashboard_screen.dart';
 import 'parent_dashboard_screen.dart';
 import 'student_profile_setup_screen.dart';
+import 'force_change_password_screen.dart';
 import '../main.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -41,6 +43,10 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _performLogout() async {
+    LoginScreen.loggedInUser = null;
+    LoginScreen.loggedInRole = null;
+    DatabaseHelper().clearCache();
+    AvatarUtils.clearCache();
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('remember_me', false);
@@ -65,6 +71,23 @@ class _LoginScreenState extends State<LoginScreen> {
     pendingDeepLinkRoute = null; // Clear it once used
 
     if (!mounted) return;
+
+    final currentAuthUser = Supabase.instance.client.auth.currentUser;
+    final bool mustChangePassword =
+        currentAuthUser?.userMetadata?['must_change_password'] == true;
+    if (mustChangePassword) {
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(
+          builder: (context) => ForceChangePasswordScreen(
+            username: user['username'],
+            role: user['role'] ?? 'student',
+            deepLinkRoute: deepLinkRoute,
+          ),
+        ),
+      );
+      return;
+    }
 
     if (user['role'] == 'teacher') {
       Navigator.pushReplacement(
@@ -205,40 +228,154 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _showForgotPasswordDialog() {
+    final prefill = _usernameController.text.trim();
+    final emailCtrl = TextEditingController(
+      text: prefill.contains('@') ? prefill : '',
+    );
+    bool isSending = false;
+    String? dialogError;
+    bool emailSent = false;
+
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(
-          'Forgot Password?',
-          style: GoogleFonts.poppins(
-            color: const Color(0xFF2B81B7),
-            fontWeight: FontWeight.bold,
-            fontSize: 18,
-          ),
-        ),
-        content: Text(
-          'For security reasons, password resets must be verified. Please contact your school administrator or IT department to request a password reset.',
-          style: GoogleFonts.poppins(
-            fontSize: 13.5,
-            height: 1.45,
-            color: const Color(0xFF334E68),
-          ),
-        ),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(
-              'Understood',
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          return AlertDialog(
+            title: Text(
+              emailSent ? 'Check Your Email' : 'Forgot Password?',
               style: GoogleFonts.poppins(
-                fontWeight: FontWeight.bold,
                 color: const Color(0xFF2B81B7),
+                fontWeight: FontWeight.bold,
+                fontSize: 18,
               ),
             ),
-          ),
-        ],
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (emailSent) ...[
+                    Text(
+                      'If an account exists for "${emailCtrl.text.trim()}", a password reset link has been sent. Please check your inbox (and spam folder).',
+                      style: GoogleFonts.poppins(
+                        fontSize: 13.5,
+                        height: 1.45,
+                        color: const Color(0xFF334E68),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'If you no longer have access to this email, contact your school administrator for assistance.',
+                      style: GoogleFonts.poppins(
+                        fontSize: 12,
+                        color: const Color(0xFF64748B),
+                      ),
+                    ),
+                  ] else ...[
+                    Text(
+                      'Enter your registered email address and we will send you a password reset link.',
+                      style: GoogleFonts.poppins(
+                        fontSize: 13.5,
+                        height: 1.45,
+                        color: const Color(0xFF334E68),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: emailCtrl,
+                      keyboardType: TextInputType.emailAddress,
+                      enabled: !isSending,
+                      decoration: InputDecoration(
+                        labelText: 'Email Address',
+                        prefixIcon: const Icon(Icons.email_outlined, size: 20),
+                        errorText: dialogError,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'Need help? Contact your school administrator or IT department.',
+                      style: GoogleFonts.poppins(
+                        fontSize: 11.5,
+                        color: const Color(0xFF64748B),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            actions: [
+              if (emailSent)
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: Text(
+                    'Done',
+                    style: GoogleFonts.poppins(
+                      fontWeight: FontWeight.bold,
+                      color: const Color(0xFF2B81B7),
+                    ),
+                  ),
+                )
+              else ...[
+                TextButton(
+                  onPressed: isSending ? null : () => Navigator.pop(dialogContext),
+                  child: Text(
+                    'Cancel',
+                    style: GoogleFonts.poppins(
+                      fontWeight: FontWeight.w600,
+                      color: const Color(0xFF64748B),
+                    ),
+                  ),
+                ),
+                ElevatedButton(
+                  onPressed: isSending
+                      ? null
+                      : () async {
+                          final email = emailCtrl.text.trim();
+                          if (email.isEmpty || !email.contains('@')) {
+                            setDialogState(
+                              () => dialogError = 'Please enter a valid email address.',
+                            );
+                            return;
+                          }
+                          setDialogState(() {
+                            isSending = true;
+                            dialogError = null;
+                          });
+                          try {
+                            await DatabaseHelper().sendPasswordResetEmail(email);
+                            setDialogState(() {
+                              isSending = false;
+                              emailSent = true;
+                            });
+                          } catch (e) {
+                            setDialogState(() {
+                              isSending = false;
+                              dialogError = AestheticDialogs.getCleanErrorMessage(e);
+                            });
+                          }
+                        },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF2B81B7),
+                    foregroundColor: Colors.white,
+                  ),
+                  child: isSending
+                      ? const SizedBox(
+                          height: 16,
+                          width: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Text('Send Reset Link'),
+                ),
+              ],
+            ],
+          );
+        },
       ),
-    );
+    ).whenComplete(emailCtrl.dispose);
   }
 
   Widget _buildRoleChip(IconData icon, String label) {

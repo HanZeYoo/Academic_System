@@ -14,6 +14,7 @@ import 'shared_profile_screen.dart';
 import 'settings_screen.dart';
 import 'login_screen.dart';
 import 'admin_archive_screen.dart';
+import 'audit_logs_screen.dart';
 import 'user_management_screen.dart';
 import 'enrollment_management_screen.dart';
 import '../utils/role_theme.dart';
@@ -407,6 +408,7 @@ class _AdminDashboardState extends State<AdminDashboard> {
           tabs: const [
             _AdminTabItem(title: 'User Accounts', icon: Icons.manage_accounts_outlined),
             _AdminTabItem(title: 'Archive & Bin', icon: Icons.archive_outlined),
+            _AdminTabItem(title: 'Audit Logs', icon: Icons.history_edu_outlined),
             _AdminTabItem(title: 'System Settings', icon: Icons.settings_outlined),
           ],
           activeIndex: _systemSubTab,
@@ -417,7 +419,9 @@ class _AdminDashboardState extends State<AdminDashboard> {
               ? const UserManagementScreen()
               : _systemSubTab == 1
                   ? const AdminArchiveScreen()
-                  : SettingsScreen(username: widget.username, role: 'admin'),
+                  : _systemSubTab == 2
+                      ? const AuditLogsScreen()
+                      : SettingsScreen(username: widget.username, role: 'admin'),
         ),
       ],
     );
