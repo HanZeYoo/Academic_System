@@ -6,6 +6,7 @@ import '../utils/avatar_utils.dart';
 import 'class_evaluation_report_screen.dart';
 import 'student_evaluation_detail_screen.dart';
 import '../services/early_warning_service.dart';
+import '../services/grade_calculator_service.dart';
 import '../widgets/pagination_controls.dart';
 import '../widgets/skeleton_loader.dart';
 
@@ -225,7 +226,6 @@ class _AcademicEvaluationScreenState
 
     // 4. Precompute per-student metrics in O(S + R)
     double totalAttPct = 0.0;
-    final dbHelper = DatabaseHelper();
     for (final student in _students) {
       final sid = student['student_id'].toString();
       final sName = student['name']?.toString() ?? '';
@@ -289,7 +289,7 @@ class _AcademicEvaluationScreenState
       }
       _cachedCategoryStats[sid] = catMap;
 
-      // Grade computation
+      // Grade computation (delegated to centralized GradeCalculatorService)
       double grade = 0.0;
       if (studentScores.isNotEmpty) {
         final wwStats = catMap['Written Works']!;
@@ -298,43 +298,11 @@ class _AcademicEvaluationScreenState
         final hasAssessmentData =
             wwStats['hasData'] == true || ptStats['hasData'] == true || teStats['hasData'] == true;
         if (hasAssessmentData) {
-          if (_assessmentSetup != null) {
-            final wWW = (_assessmentSetup!['ww_weight'] as num?)?.toDouble() ?? 30;
-            final wPT = (_assessmentSetup!['pt_weight'] as num?)?.toDouble() ?? 50;
-            final wTE = (_assessmentSetup!['te_weight'] as num?)?.toDouble() ?? 20;
-            final wAttendance = (_assessmentSetup!['attendance_weight'] as num?)?.toDouble() ?? 0;
-
-            double totalWeight = 0;
-            double earned = 0;
-            if (wwStats['hasData'] == true) {
-              earned += (wwStats['pct'] as double) * (wWW / 100);
-              totalWeight += (wWW / 100);
-            }
-            if (ptStats['hasData'] == true) {
-              earned += (ptStats['pct'] as double) * (wPT / 100);
-              totalWeight += (wPT / 100);
-            }
-            if (teStats['hasData'] == true) {
-              earned += (teStats['pct'] as double) * (wTE / 100);
-              totalWeight += (wTE / 100);
-            }
-            if (wAttendance > 0) {
-              earned += attPct * (wAttendance / 100);
-              totalWeight += (wAttendance / 100);
-            }
-            if (totalWeight > 0) {
-              grade = dbHelper.transmuteGrade(earned / totalWeight);
-            }
-          } else {
-            double total = 0, max = 0;
-            for (final r in studentScores) {
-              total += (r['score'] as num?)?.toDouble() ?? 0;
-              max += (r['total_score'] as num?)?.toDouble() ?? 0;
-            }
-            if (max > 0) {
-              grade = dbHelper.transmuteGrade((total / max) * 100);
-            }
-          }
+          grade = GradeCalculatorService.computeSubjectGrade(
+            subjectScores: studentScores,
+            setup: _assessmentSetup,
+            classAttendancePct: attPct,
+          ).finalGrade;
         }
       }
       _cachedGrades[sid] = grade;

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import '../database_helper.dart';
+import '../services/grade_calculator_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'reports_generation_screen.dart';
 import '../utils/dialog_utils.dart';
@@ -42,28 +43,6 @@ class _AdminOverviewScreenState extends State<AdminOverviewScreen> {
   void initState() {
     super.initState();
     _loadDashboardData();
-  }
-
-  double _categoryAvg(
-    String studentId,
-    String category,
-    List<Map<String, dynamic>> allScores,
-  ) {
-    final s = allScores
-        .where(
-          (r) =>
-              r['student_id'].toString() == studentId &&
-              r['category'].toString().toLowerCase() == category.toLowerCase(),
-        )
-        .toList();
-    if (s.isEmpty) return 0.0;
-    double total = 0, max = 0;
-    for (final r in s) {
-      total += (r['score'] as num?)?.toDouble() ?? 0;
-      max += (r['total_score'] as num?)?.toDouble() ?? 0;
-    }
-    if (max == 0) return 0.0;
-    return (total / max) * 100;
   }
 
   Future<void> _loadDashboardData() async {
@@ -200,43 +179,10 @@ class _AdminOverviewScreenState extends State<AdminOverviewScreen> {
           final stScores = scoresByStudent[studentId] ?? const [];
           if (stScores.isEmpty) continue;
 
-          double grade = 0.0;
-
-          if (setup != null) {
-            final wWW = (setup['ww_weight'] as num?)?.toDouble() ?? 30;
-            final wPT = (setup['pt_weight'] as num?)?.toDouble() ?? 50;
-            final wTE = (setup['te_weight'] as num?)?.toDouble() ?? 20;
-
-            final wwAvg = _categoryAvg(studentId, 'Written Works', stScores);
-            final ptAvg = _categoryAvg(studentId, 'Performance Tasks', stScores);
-            final teAvg = _categoryAvg(studentId, 'Term Exams', stScores);
-
-            double totalWeight = 0;
-            double earned = 0;
-
-            bool hasWW = stScores.any((r) => r['category'].toString().toLowerCase() == 'written works');
-            bool hasPT = stScores.any((r) => r['category'].toString().toLowerCase() == 'performance tasks');
-            bool hasTE = stScores.any((r) => r['category'].toString().toLowerCase() == 'term exams');
-
-            if (hasWW) { earned += wwAvg * (wWW / 100); totalWeight += (wWW / 100); }
-            if (hasPT) { earned += ptAvg * (wPT / 100); totalWeight += (wPT / 100); }
-            if (hasTE) { earned += teAvg * (wTE / 100); totalWeight += (wTE / 100); }
-
-            if (totalWeight > 0) {
-              double initialGrade = earned / totalWeight;
-              grade = db.transmuteGrade(initialGrade);
-            }
-          } else {
-            double total = 0, max = 0;
-            for (final r in stScores) {
-              total += (r['score'] as num?)?.toDouble() ?? 0;
-              max += (r['total_score'] as num?)?.toDouble() ?? 0;
-            }
-            if (max > 0) {
-              double initialGrade = (total / max) * 100;
-              grade = db.transmuteGrade(initialGrade);
-            }
-          }
+          final double grade = GradeCalculatorService.computeSubjectGrade(
+            subjectScores: stScores,
+            setup: setup,
+          ).finalGrade;
 
           if (grade > 0) {
             subjectStats[subjectName]!['total'] = subjectStats[subjectName]!['total']! + 1;

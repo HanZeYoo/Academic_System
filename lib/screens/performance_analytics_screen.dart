@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import '../database_helper.dart';
 import '../models/ecr_transmutation_model.dart';
+import '../services/grade_calculator_service.dart';
 import '../widgets/pagination_controls.dart';
 import '../widgets/skeleton_loader.dart';
 
@@ -427,62 +428,14 @@ class _PerformanceAnalyticsScreenState extends State<PerformanceAnalyticsScreen>
     Map<String, dynamic>? setup,
     double attendancePct,
   ) {
-    if (setup != null) {
-      final wWW = (setup['ww_weight'] as num?)?.toDouble() ?? 30;
-      final wPT = (setup['pt_weight'] as num?)?.toDouble() ?? 50;
-      final wTE = (setup['te_weight'] as num?)?.toDouble() ?? 20;
-      final wAttendance = (setup['attendance_weight'] as num?)?.toDouble() ?? 0;
-
-      final wwAvg = _categoryAvg(studentId, 'Written Works', allScores, setup);
-      final ptAvg = _categoryAvg(studentId, 'Performance Tasks', allScores, setup);
-      final teAvg = _categoryAvg(studentId, 'Term Exams', allScores, setup);
-
-      if (wwAvg == 0 && ptAvg == 0 && teAvg == 0) {
-        if (allScores.where((r) => r['student_id'].toString() == studentId).isEmpty) {
-          return 0.0;
-        }
-      }
-
-      double totalWeight = 0;
-      double earned = 0;
-
-      bool hasWW = allScores.any((r) => r['student_id'].toString() == studentId && r['category'].toString().toLowerCase() == 'written works');
-      bool hasPT = allScores.any((r) => r['student_id'].toString() == studentId && r['category'].toString().toLowerCase() == 'performance tasks');
-      bool hasTE = allScores.any((r) => r['student_id'].toString() == studentId && r['category'].toString().toLowerCase() == 'term exams');
-
-      if (hasWW) {
-        earned += wwAvg * (wWW / 100);
-        totalWeight += (wWW / 100);
-      }
-      if (hasPT) {
-        earned += ptAvg * (wPT / 100);
-        totalWeight += (wPT / 100);
-      }
-      if (hasTE) {
-        earned += teAvg * (wTE / 100);
-        totalWeight += (wTE / 100);
-      }
-
-      if (wAttendance > 0) {
-        earned += attendancePct * (wAttendance / 100);
-        totalWeight += (wAttendance / 100);
-      }
-
-      if (totalWeight == 0) return 0.0;
-      double initialGrade = earned / totalWeight;
-      return DatabaseHelper().transmuteGrade(initialGrade);
-    }
-
-    final s = allScores.where((r) => r['student_id'].toString() == studentId).toList();
-    if (s.isEmpty) return 0.0;
-    double total = 0, max = 0;
-    for (final r in s) {
-      total += (r['score'] as num?)?.toDouble() ?? 0;
-      max += (r['total_score'] as num?)?.toDouble() ?? 0;
-    }
-    if (max == 0) return 0.0;
-    double initialGrade = (total / max) * 100;
-    return DatabaseHelper().transmuteGrade(initialGrade);
+    final studentScores = allScores
+        .where((r) => r['student_id'].toString() == studentId)
+        .toList();
+    return GradeCalculatorService.computeSubjectGrade(
+      subjectScores: studentScores,
+      setup: setup,
+      classAttendancePct: attendancePct,
+    ).finalGrade;
   }
 
   double _categoryAvg(

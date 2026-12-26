@@ -30,7 +30,6 @@ class _ParentNotificationScreenState
   List<Map<String, dynamic>> _atRiskStudents = [];
 
   String? _selectedStudentId;
-  String? _selectedClassCode;
   String? _selectedReason;
   final TextEditingController _messageController = TextEditingController();
   bool _sendViaEmail = true; // Toggle for mock Email sending

@@ -508,7 +508,6 @@ class _EncodeScoresScreenState extends State<EncodeScoresScreen> {
       return;
     }
 
-    int matchedCount = 0;
     for (int i = 1; i < _cachedCsvData!.length; i++) { // Skip header only
       final row = _cachedCsvData![i];
       if (row.isEmpty || row[0].toString().trim().isEmpty) continue;
@@ -542,7 +541,6 @@ class _EncodeScoresScreenState extends State<EncodeScoresScreen> {
          
          if (scoreVal != null && _scoreControllers.containsKey(csvStudentId)) {
             _scoreControllers[csvStudentId]!.text = scoreVal.toString();
-            matchedCount++;
          }
       }
     }

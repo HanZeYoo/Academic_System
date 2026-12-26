@@ -175,10 +175,6 @@ class _AdminDashboardState extends State<AdminDashboard> {
     return 'SUPER ADMIN';
   }
 
-  Color _getRoleBadgeColor() {
-    return RoleTheme.getRoleTheme(_currentRole).badgeTextColor;
-  }
-
   String _getAppBarTitle(List<_DashboardMenuItem> menuItems) {
     if (_isProfileOpen) return 'My Profile';
     if (_selectedIndex >= 0 && _selectedIndex < menuItems.length) {

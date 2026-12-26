@@ -47,3 +47,8 @@ app.*.map.json
 # Raw fixture ignore
 test/fixtures/raw_*
 test/fixtures/real_*
+
+# Local temporary / scratch files
+temp_*.txt
+temp_*.ps1
+test/scratch_*.dart
