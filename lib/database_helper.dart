@@ -75,6 +75,36 @@ class DatabaseHelper {
     return trimmed.isNotEmpty ? trimmed : 'student123';
   }
 
+  /// Normalizes an RFID / NFC UID string to match the colon-separated uppercase hex
+  /// format emitted by Android/iOS NFC scans (e.g. `04:A1:2B:3C`).
+  /// Returns `null` when null or blank.
+  static String? normalizeNfcUid(String? raw) {
+    final trimmed = raw?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+
+    // Case 1: Separated hex bytes (e.g. "04:a1:2b:3c", "04-A1-2B-3C", "04 A1 2B 3C", "4:a1:2b:3c")
+    if (RegExp(r'^[0-9a-fA-F]{1,2}(?:[:\-\s]+[0-9a-fA-F]{1,2})+$').hasMatch(trimmed)) {
+      return trimmed
+          .split(RegExp(r'[:\-\s]+'))
+          .map((part) => part.padLeft(2, '0').toUpperCase())
+          .join(':');
+    }
+
+    // Case 2: Continuous pure hex string for standard 4-, 7-, or 10-byte NFC UIDs (8, 14, or 20 chars)
+    if (RegExp(r'^[0-9a-fA-F]+$').hasMatch(trimmed) &&
+        (trimmed.length == 8 || trimmed.length == 14 || trimmed.length == 20)) {
+      final upper = trimmed.toUpperCase();
+      final pairs = <String>[];
+      for (int i = 0; i < upper.length; i += 2) {
+        pairs.add(upper.substring(i, i + 2));
+      }
+      return pairs.join(':');
+    }
+
+    // Case 3: Other custom/decimal RFID formats — preserve trimmed uppercase value
+    return trimmed.toUpperCase();
+  }
+
   String _hashPassword(String password) {
     final bytes = utf8.encode(password);
     return sha256.convert(bytes).toString();

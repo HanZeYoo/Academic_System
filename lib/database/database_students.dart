@@ -15,10 +15,12 @@ extension DatabaseHelperStudents on DatabaseHelper {
     String? parentName,
     String? parentContact,
     String? address,
+    String? nfcUid,
   }) async {
     final activeYear = await getActiveSchoolYear();
     final trimmedStudentId = studentId.trim();
     final studentDefaultPassword = DatabaseHelper.defaultStudentPassword(trimmedStudentId);
+    final normalizedNfcUid = DatabaseHelper.normalizeNfcUid(nfcUid);
 
     // Insert student
     await Supabase.instance.client.from('students').insert({
@@ -35,6 +37,7 @@ extension DatabaseHelperStudents on DatabaseHelper {
       'parent_contact': parentContact,
       'address': address,
       'school_year': activeYear,
+      if (normalizedNfcUid != null) 'nfc_uid': normalizedNfcUid,
     });
 
     // Auto-create user account for student (without replacing active Admin session)
@@ -91,6 +94,8 @@ extension DatabaseHelperStudents on DatabaseHelper {
     String? parentName,
     String? parentContact,
     String? address,
+    String? nfcUid,
+    bool clearNfcUid = false,
   }) async {
     await Supabase.instance.client.from('students').update({
       if (studentId != null) 'student_id': studentId,
@@ -105,6 +110,10 @@ extension DatabaseHelperStudents on DatabaseHelper {
       if (parentName != null) 'parent_name': parentName,
       if (parentContact != null) 'parent_contact': parentContact,
       if (address != null) 'address': address,
+      if (clearNfcUid)
+        'nfc_uid': null
+      else if (nfcUid != null)
+        'nfc_uid': DatabaseHelper.normalizeNfcUid(nfcUid),
     }).eq('id', id);
 
     if (oldEmail != null && email != null && oldEmail != email) {
@@ -368,11 +377,25 @@ extension DatabaseHelperStudents on DatabaseHelper {
   }
 
 
+  // Get a single student by NFC / RFID UID
+  Future<Map<String, dynamic>?> getStudentByNfcUid(String nfcUid) async {
+    final normalized = DatabaseHelper.normalizeNfcUid(nfcUid);
+    if (normalized == null) return null;
+    final results = await Supabase.instance.client
+        .from('students')
+        .select()
+        .eq('nfc_uid', normalized)
+        .limit(1);
+    if (results.isNotEmpty) return Map<String, dynamic>.from(results.first);
+    return null;
+  }
+
   // Update student NFC UID
   Future<void> updateStudentNfcUid(String studentId, String uid) async {
+    final normalized = DatabaseHelper.normalizeNfcUid(uid) ?? uid.trim();
     await Supabase.instance.client
         .from('students')
-        .update({'nfc_uid': uid})
+        .update({'nfc_uid': normalized})
         .eq('student_id', studentId);
   }
 

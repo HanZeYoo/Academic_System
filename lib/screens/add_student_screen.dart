@@ -20,6 +20,7 @@ class _AddStudentScreenState extends State<AddStudentScreen> {
   final TextEditingController _firstNameController = TextEditingController();
   final TextEditingController _lastNameController = TextEditingController();
   final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _nfcUidController = TextEditingController();
   
   final TextEditingController _parentNameController = TextEditingController();
   final TextEditingController _parentContactController = TextEditingController();
@@ -56,8 +57,22 @@ class _AddStudentScreenState extends State<AddStudentScreen> {
       _parentNameController.text = s['parent_name'] ?? '';
       _parentContactController.text = s['parent_contact'] ?? '';
       _parentEmailController.text = s['parent_email'] ?? '';
+      _nfcUidController.text = s['nfc_uid']?.toString() ?? '';
       _profilePicture = s['profile_picture']?.toString();
     }
+  }
+
+  @override
+  void dispose() {
+    _studentIdController.dispose();
+    _firstNameController.dispose();
+    _lastNameController.dispose();
+    _emailController.dispose();
+    _nfcUidController.dispose();
+    _parentNameController.dispose();
+    _parentContactController.dispose();
+    _parentEmailController.dispose();
+    super.dispose();
   }
 
   Future<void> _saveStudent() async {
@@ -173,6 +188,24 @@ class _AddStudentScreenState extends State<AddStudentScreen> {
     }
 
     final fullName = '${_firstNameController.text} ${_lastNameController.text}';
+    final normalizedNfcUid = DatabaseHelper.normalizeNfcUid(_nfcUidController.text);
+    final existingNfcUid = widget.existingStudent != null
+        ? DatabaseHelper.normalizeNfcUid(widget.existingStudent!['nfc_uid']?.toString())
+        : null;
+
+    if (normalizedNfcUid != null && normalizedNfcUid != existingNfcUid) {
+      final nfcOwner = await dbHelper.getStudentByNfcUid(normalizedNfcUid);
+      if (nfcOwner != null) {
+        setState(() => _isLoading = false);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Error: RFID / NFC UID is already assigned to another student!'),
+            backgroundColor: Colors.red,
+          ));
+        }
+        return;
+      }
+    }
 
     if (widget.existingStudent != null) {
       await DatabaseHelper().updateStudent(
@@ -186,6 +219,8 @@ class _AddStudentScreenState extends State<AddStudentScreen> {
         parentName: _parentNameController.text.trim().isNotEmpty ? _parentNameController.text.trim() : null,
         parentContact: _parentContactController.text.trim().isNotEmpty ? _parentContactController.text.trim() : null,
         parentEmail: parentEmailToCheck.isNotEmpty ? parentEmailToCheck : null,
+        nfcUid: normalizedNfcUid,
+        clearNfcUid: normalizedNfcUid == null,
       );
     } else {
       final parentAlreadyExists = parentEmailToCheck.isNotEmpty && existingParentUser != null;
@@ -202,6 +237,7 @@ class _AddStudentScreenState extends State<AddStudentScreen> {
         parentEmail: parentEmailToCheck,
         parentName: parentNameValue.isNotEmpty ? parentNameValue : null,
         parentContact: parentContactValue.isNotEmpty ? parentContactValue : null,
+        nfcUid: normalizedNfcUid,
       );
 
       // Send Welcome Email to Student & Parent
@@ -607,6 +643,12 @@ class _AddStudentScreenState extends State<AddStudentScreen> {
                       inputFormatters: [
                         TextInputFormatter.withFunction((oldValue, newValue) => newValue.copyWith(text: newValue.text.toLowerCase())),
                       ],
+                    ),
+                    const SizedBox(height: 16),
+                    _buildTextField(
+                      label: 'RFID / NFC UID (Optional)',
+                      hint: 'e.g. 04:A1:2B:3C (or leave blank to scan later)',
+                      controller: _nfcUidController,
                     ),
                   ],
                 ),

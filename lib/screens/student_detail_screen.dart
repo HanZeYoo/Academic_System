@@ -262,6 +262,20 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
              builder: (c) => const Center(child: CircularProgressIndicator()),
            );
            try {
+             final existingOwner = await DatabaseHelper().getStudentByNfcUid(uid);
+             if (existingOwner != null &&
+                 existingOwner['student_id']?.toString() != studentId) {
+               if (mounted) {
+                 Navigator.pop(context); // close loading
+                 ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                   content: Text(
+                     'This NFC card is already linked to ${existingOwner['name']} (${existingOwner['student_id']}).',
+                   ),
+                   backgroundColor: Colors.red,
+                 ));
+               }
+               return;
+             }
              await DatabaseHelper().updateStudentNfcUid(studentId, uid);
              if (mounted) {
                 setState(() {
@@ -427,6 +441,15 @@ class _StudentDetailScreenState extends State<StudentDetailScreen> {
                     _buildInfoRow(Icons.school, 'Grade Level', student['grade_level'] ?? 'N/A'),
                     const Divider(height: 1),
                     _buildInfoRow(Icons.class_, 'Section', student['section'] ?? 'N/A'),
+                    const Divider(height: 1),
+                    _buildInfoRow(
+                      Icons.nfc,
+                      'RFID / NFC UID',
+                      (student['nfc_uid'] != null &&
+                              student['nfc_uid'].toString().trim().isNotEmpty)
+                          ? student['nfc_uid'].toString()
+                          : 'Not Registered',
+                    ),
                   ]),
 
                   const SizedBox(height: 24),

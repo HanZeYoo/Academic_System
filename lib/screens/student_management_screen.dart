@@ -37,16 +37,21 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
     if (_searchQuery.trim().isEmpty) return _students;
     final q = _searchQuery.toLowerCase().trim();
     final cleanQ = q.replaceAll(RegExp(r'[\s\-]'), '');
+    final cleanNfcQ = q.replaceAll(RegExp(r'[:\-\s]'), '');
     return _students.where((s) {
       final name = (s['name'] ?? '').toString().toLowerCase();
       final id = (s['student_id'] ?? '').toString().toLowerCase();
       final cleanId = id.replaceAll(RegExp(r'[\s\-]'), '');
+      final nfcUid = (s['nfc_uid'] ?? '').toString().toLowerCase();
+      final cleanNfc = nfcUid.replaceAll(RegExp(r'[:\-\s]'), '');
       final grade = (s['grade_level'] ?? '').toString().toLowerCase();
       final section = (s['section'] ?? '').toString().toLowerCase();
       final gender = (s['gender'] ?? '').toString().toLowerCase();
       return name.contains(q) ||
           id.contains(q) ||
           (cleanQ.isNotEmpty && cleanId.contains(cleanQ)) ||
+          nfcUid.contains(q) ||
+          (cleanNfcQ.isNotEmpty && cleanNfc.contains(cleanNfcQ)) ||
           grade.contains(q) ||
           section.contains(q) ||
           gender.contains(q);
@@ -127,6 +132,60 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
 
       if (!mounted) return;
 
+      final headerRow = fields.first;
+      final Map<String, int> headerIndex = {};
+      for (int c = 0; c < headerRow.length; c++) {
+        final key = headerRow[c]
+            .toString()
+            .trim()
+            .toLowerCase()
+            .replaceAll(RegExp(r'[\s\-]+'), '_');
+        if (key.isNotEmpty) {
+          headerIndex[key] = c;
+        }
+      }
+
+      String readField(List<dynamic> row, String headerName, int fallbackIndex) {
+        final idx = headerIndex[headerName] ?? fallbackIndex;
+        if (idx < 0 || idx >= row.length) return '';
+        return row[idx].toString().trim();
+      }
+
+      String readFieldAny(
+        List<dynamic> row,
+        List<String> headerNames,
+        int fallbackIndex,
+      ) {
+        for (final name in headerNames) {
+          if (headerIndex.containsKey(name)) {
+            final idx = headerIndex[name]!;
+            if (idx < 0 || idx >= row.length) return '';
+            return row[idx].toString().trim();
+          }
+        }
+        if (fallbackIndex < 0 || fallbackIndex >= row.length) return '';
+        return row[fallbackIndex].toString().trim();
+      }
+
+      const nfcHeaders = [
+        'nfc_uid',
+        'rfid',
+        'rfid_uid',
+        'rfid_id',
+        'rfid_tag',
+        'nfc_id',
+        'nfc_tag',
+        'nfc',
+        'card_uid',
+        'card_id',
+      ];
+
+      final detectedRfidCount = dataRows
+          .where((row) =>
+              DatabaseHelper.normalizeNfcUid(readFieldAny(row, nfcHeaders, 12)) !=
+              null)
+          .length;
+
       bool sendWelcomeEmails = false;
       final confirmed = await showDialog<bool>(
         context: context,
@@ -146,6 +205,24 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
                 ),
                 const SizedBox(height: 6),
                 Text('Detected ${dataRows.length} student record(s) to import.'),
+                const SizedBox(height: 4),
+                if (detectedRfidCount > 0)
+                  Text(
+                    'Includes $detectedRfidCount pre-assigned RFID/NFC tag(s).',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      color: Color(0xFF059669),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  )
+                else
+                  const Text(
+                    'Tip: Add an optional "nfc_uid" or "rfid" column to pre-link RFID cards.',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFF64748B),
+                    ),
+                  ),
                 const SizedBox(height: 12),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
@@ -182,28 +259,11 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
 
       setState(() => _isLoading = true);
 
-      final headerRow = fields.first;
-      final Map<String, int> headerIndex = {};
-      for (int c = 0; c < headerRow.length; c++) {
-        final key = headerRow[c]
-            .toString()
-            .trim()
-            .toLowerCase()
-            .replaceAll(RegExp(r'[\s\-]+'), '_');
-        if (key.isNotEmpty) {
-          headerIndex[key] = c;
-        }
-      }
-
-      String readField(List<dynamic> row, String headerName, int fallbackIndex) {
-        final idx = headerIndex[headerName] ?? fallbackIndex;
-        if (idx < 0 || idx >= row.length) return '';
-        return row[idx].toString().trim();
-      }
-
       int importedCount = 0;
+      int rfidLinkedCount = 0;
       int duplicateCount = 0;
       int invalidCount = 0;
+      final seenNfcUids = <String>{};
       final db = DatabaseHelper();
       final emailRegex = RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$');
       final neuIdRegex = RegExp(r'^\d{2}-\d{4}-\d{3}$');
@@ -223,6 +283,8 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
         final parentName = readField(row, 'parent_name', 9);
         final parentContact = readField(row, 'parent_contact', 10);
         final address = readField(row, 'address', 11);
+        final rawNfcUid = readFieldAny(row, nfcHeaders, 12);
+        final normalizedNfcUid = DatabaseHelper.normalizeNfcUid(rawNfcUid);
 
         final cleanStudentId = studentId.replaceAll(RegExp(r'[\s\-]'), '');
         final isValidNeuId = neuIdRegex.hasMatch(studentId) ||
@@ -248,10 +310,17 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
             : null;
         final existingUser =
             email.isNotEmpty ? await db.getUserByUsername(email) : null;
+        final duplicateNfcInBatch =
+            normalizedNfcUid != null && seenNfcUids.contains(normalizedNfcUid);
+        final existingNfc = normalizedNfcUid != null && !duplicateNfcInBatch
+            ? await db.getStudentByNfcUid(normalizedNfcUid)
+            : null;
 
         if (existingId != null ||
             existingEmail != null ||
-            existingUser != null) {
+            existingUser != null ||
+            duplicateNfcInBatch ||
+            existingNfc != null) {
           duplicateCount++;
           continue;
         }
@@ -269,7 +338,13 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
           parentName: parentName.isEmpty ? null : parentName,
           parentContact: parentContact.isEmpty ? null : parentContact,
           address: address.isEmpty ? null : address,
+          nfcUid: normalizedNfcUid,
         );
+
+        if (normalizedNfcUid != null) {
+          seenNfcUids.add(normalizedNfcUid);
+          rfidLinkedCount++;
+        }
 
         if (sendWelcomeEmails) {
           final studentDefaultPassword =
@@ -313,6 +388,9 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
         final buffer = StringBuffer(
           'Successfully imported $importedCount student(s)!',
         );
+        if (rfidLinkedCount > 0) {
+          buffer.write('\n($rfidLinkedCount with RFID/NFC pre-linked)');
+        }
         if (duplicateCount > 0) {
           buffer.write('\n(Skipped $duplicateCount duplicate(s))');
         }
@@ -781,6 +859,30 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
                         ),
                       ),
                     ),
+                    if (student['nfc_uid'] != null &&
+                        student['nfc_uid'].toString().trim().isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFDCFCE7),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.nfc, size: 12, color: Color(0xFF059669)),
+                            SizedBox(width: 3),
+                            Text(
+                              'RFID Linked',
+                              style: TextStyle(
+                                color: Color(0xFF059669),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                   ],
                 ),
               ],
@@ -789,13 +891,16 @@ class _StudentManagementScreenState extends State<StudentManagementScreen> {
           IconButton(
             tooltip: 'View Profile',
             icon: const Icon(Icons.remove_red_eye_outlined, color: Color(0xFF1664C5)),
-            onPressed: () {
-              Navigator.push(
+            onPressed: () async {
+              await Navigator.push(
                 context,
                 MaterialPageRoute(
                   builder: (context) => StudentDetailScreen(student: student),
                 ),
               );
+              if (mounted) {
+                _loadStudents();
+              }
             },
           ),
           IconButton(

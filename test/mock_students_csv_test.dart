@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:academic_system/database_helper.dart';
 import 'package:csv/csv.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -18,6 +19,7 @@ void main() {
       'parent_name',
       'parent_contact',
       'address',
+      'nfc_uid',
     ];
 
     test('contains 10 valid Grade 7 Section A students with NEU ID format', () async {
@@ -33,12 +35,14 @@ void main() {
       final seenIds = <String>{};
       final seenEmails = <String>{};
       final seenParentEmails = <String>{};
+      final seenNfcUids = <String>{};
       final emailRegex = RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$');
       final neuIdRegex = RegExp(r'^\d{2}-\d{4}-\d{3}$');
+      final nfcUidRegex = RegExp(r'^([0-9A-F]{2}:){3}[0-9A-F]{2}$');
 
       for (int i = 1; i < rows.length; i++) {
         final row = rows[i].map((e) => e.toString()).toList();
-        expect(row.length, 12, reason: 'Row $i must have 12 columns');
+        expect(row.length, 13, reason: 'Row $i must have 13 columns');
 
         final studentId = row[0].trim();
         final name = row[1].trim();
@@ -52,6 +56,7 @@ void main() {
         final parentName = row[9].trim();
         final parentContact = row[10].trim();
         final address = row[11].trim();
+        final nfcUid = row[12].trim();
 
         expect(neuIdRegex.hasMatch(studentId), isTrue, reason: 'Invalid NEU student_id on row $i');
         expect(seenIds.add(studentId), isTrue, reason: 'Duplicate student_id on row $i');
@@ -76,6 +81,9 @@ void main() {
         expect(parentName.isNotEmpty, isTrue, reason: 'Empty parent_name on row $i');
         expect(parentContact.isNotEmpty, isTrue, reason: 'Empty parent_contact on row $i');
         expect(address.isNotEmpty, isTrue, reason: 'Empty address on row $i');
+        expect(nfcUidRegex.hasMatch(nfcUid), isTrue, reason: 'Invalid nfc_uid format on row $i');
+        expect(DatabaseHelper.normalizeNfcUid(nfcUid), nfcUid, reason: 'nfc_uid must be normalized on row $i');
+        expect(seenNfcUids.add(nfcUid), isTrue, reason: 'Duplicate nfc_uid on row $i');
       }
     });
   });
